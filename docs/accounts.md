@@ -3,6 +3,7 @@
 - [添加账号](#添加账号)
 - [凭证与保活](#凭证与保活)
 - [每日签到与活动](#每日签到与活动)
+- [新账号仅在网页注册时](#新账号仅在网页注册时)
 - [官方活动规则](#官方活动规则)
 - [额度与余额](#额度与余额)
 - [团队与企业账号](#团队与企业账号)
@@ -17,7 +18,9 @@
 | **导入本机凭证** | 点「扫描本地凭证」，弹窗会按区域列出检测到的凭证，选中后点「导入」 |
 | **OAuth 设备授权** | 点「+ 添加账号 (OAuth)」，选择区域，在浏览器里打开官方授权链接完成登录。网关自动轮询结果并把账号加入池 |
 | **PAT** | 在 Qoder 网页版「设置 → Personal Access Token」创建一个 `pt-` 令牌，然后在看板点「导入 PAT」并粘贴 |
-| **JSON 导入 / 导出** | 可以导出全部或单个账号（凭证可选是否一并导出）；导入时支持预检（Dry-Run）和按 UID 覆盖 |
+| **JSON 导入 / 导出** | 浏览器只导出账号元数据，不能用作恢复凭证的备份。导入时支持预检（Dry-Run）和按 UID 覆盖 |
+
+需要迁移账号时，在服务器终端运行 `python qoder_proxy.py --backup-accounts <新文件>`；备份路径必须在账号目录之外且不能已存在。Docker 示例：`docker compose exec qoder-proxy python qoder_proxy.py --backup-accounts /tmp/qoder-backup.json`，随后用 `docker compose cp qoder-proxy:/tmp/qoder-backup.json ./qoder-backup.json` 复制到仅你可读的位置，确认保存后删除容器内副本。备份含明文凭证，不要上传或分享；恢复时从面板导入该文件。
 
 **扫描本地凭证**会读取以下位置，整个过程只读，导入前需要你逐条确认：
 
@@ -26,7 +29,15 @@
 | 桌面 App（仅 Windows） | `%APPDATA%\com.qodercn.app.stable\auth.v1.dat` | `%APPDATA%\com.qoder.app.stable\auth.v1.dat` |
 | Qoder CLI | `~/.qoder-cn/.auth/user*` | `~/.qoder/.auth/user*` |
 
-网关启动时如果发现本机凭证，只会在日志里提示数量，不会自动导入。
+网关启动时如果发现本机凭证，只会在日志里提示数量，不会自动导入。面板只接受网关扫描发现的有效凭证。
+
+自定义路径请在**网关主机终端**导入；建议先停止网关，导入后重新启动：
+
+```bash
+python qoder_proxy.py --import-local-credential "<本机凭证文件>" --credential-realm cn --credential-format cli
+```
+
+国际版用 `--credential-realm intl`；桌面加密凭证用 `--credential-format app`，需保留同目录的 `Local State`，且运行账户须有解密权限。加密 CLI 凭证需同目录的 `machine_id`。Docker 中路径是容器内路径，可用 Compose 的一次性容器并只读挂载凭证目录；如使用了自定义账号目录，传同一个 `--accounts-dir`。此命令不接受 URL 或 Windows 网络路径。
 
 ## 凭证与保活
 
@@ -65,6 +76,12 @@
 - 任务完成之后，整点巡检或点击「一键签到」时会自动领取；当天名额发完的话，第二天 10:00 之后会自动重试
 - 领到的兑换码按账号保存在账号文件的 `campaignCodes` 里，重启后不会丢失，看板会按账号显示
 - 上游判定为「同一人已领取」（`SAME_PERSON_ALREADY_CLAIMED`）的账号，6 小时内不再重复尝试
+
+## 新账号仅在网页注册时
+
+网页或邀请链接完成注册，不等于已激活桌面端新人权益。请用**同一个账号**登录对应区域的最新版 Qoder 官方桌面端，在官方客户端查看套餐、余额和活动；有明确的新人任务时，按活动说明完成。之后回到网关账号页点击「刷新积分」，再检查签到与福利中心。
+
+新人试用、每日活动和 Pro 福利包是不同权益，由上游各自判定和发放。网关不会代办首次登录、激活或发放积分。上游没有展示活动时，只能确认当前未展示，不能判定是未登录、账号无资格、名额已尽，还是其他原因。仍无活动时，可运行 `python _diag_campaign.py --uid UID_PREFIX` 本地诊断（只读，不会领取奖励）；分享诊断结果前请脱敏。
 
 ## 官方活动规则
 

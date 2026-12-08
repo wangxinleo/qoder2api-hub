@@ -16,6 +16,7 @@
 python qoder_proxy.py [--host HOST] [--port PORT] [--lan] [--api-key KEY]
                       [--accounts-dir DIR] [--usage-dir DIR]
                       [--panel-password PWD] [--system-prompt TEXT] [--pid-file FILE]
+python qoder_proxy.py [--accounts-dir DIR] (--set-panel-password | --backup-accounts FILE | --import-local-credential FILE)
 ```
 
 | 参数 | 默认值 | 说明 |
@@ -26,7 +27,10 @@ python qoder_proxy.py [--host HOST] [--port PORT] [--lan] [--api-key KEY]
 | `--api-key` | `$API_KEY` / `$QD_PROXY_KEY` | 启动级 API Key。看板里一旦配置了 Key，这个参数就不再生效 |
 | `--accounts-dir` | `$ACCOUNTS_DIR` 或 `./accounts` | 账号与设置目录 |
 | `--usage-dir` | `$QD_PROXY_USAGE_DIR` 或 `./usage` | 用量流水目录 |
-| `--panel-password` | — | 启动时设置面板密码 |
+| `--panel-password` | — | 启动时显式设置面板密码；优先使用交互方式，避免参数被记录 |
+| `--set-panel-password` | — | 在服务器终端交互设置或重置面板密码，完成后退出 |
+| `--backup-accounts FILE` | — | 离线写入可恢复账号备份，要求新文件且在账号目录之外 |
+| `--import-local-credential FILE` | — | 终端导入指定文件，配合 `--credential-realm cn/intl` 和 `--credential-format cli/app` |
 | `--system-prompt` | — | 请求没有提供系统提示词时，使用此参数的内容 |
 | `--pid-file` | — | 把进程 PID 写入该文件，退出时删除（`stop-qoder-proxy.bat` 依赖它） |
 
@@ -38,10 +42,14 @@ python qoder_proxy.py [--host HOST] [--port PORT] [--lan] [--api-key KEY]
 
 ## 面板密码
 
-- 打开看板需要输入面板密码，默认是 `admin`。它和 API Key 互相独立
-- 密码以 PBKDF2-SHA256 摘要保存，不存明文
-- 登录会话有效期 7 天，网关重启后依然有效；修改密码会让所有已登录的浏览器下线
-- 面板还在用默认密码时，看板不会显示明文 API Key。请先修改密码
+- 面板没有可用的默认密码。新安装或旧安装未设置自定义密码时，所有网络接口上的面板登录均锁定；推理 API 独立，不受面板首设影响。
+- 首设或忘记密码时，在服务器终端运行 `python qoder_proxy.py --set-panel-password`；Docker 下运行 `docker compose exec qoder-proxy python qoder_proxy.py --set-panel-password`。若使用自定义账号目录，请传入同一个 `--accounts-dir`。新密码至少 12 字符，不能使用旧版默认口令。
+- 密码以 PBKDF2-SHA256 摘要保存。已有自定义密码保留；升级后旧会话需重新登录。之后的会话有效期为 7 天，同一密码版本的会话可跨重启，改密码会立即使旧会话失效。
+
+## 设置文件（`accounts/settings.json`）
+
+- 保存任何设置时，网关先读取现有文件再做修改；文件不存在或内容为空时按全新安装处理，带 UTF-8 BOM 也能正常读取。
+- 文件解析失败或读取出错（例如被其他程序占用）时，保存会失败并在界面返回错误，原文件保持不变：网关不会用只含本次修改的配置覆盖整份文件。日志出现 `settings.json is invalid; refusing to overwrite it` 时，请先修复或移走该文件，再重新保存。
 
 ## API Key 与出口绑定
 
@@ -56,12 +64,8 @@ python qoder_proxy.py [--host HOST] [--port PORT] [--lan] [--api-key KEY]
 
 **鉴权规则：**
 
-- 只要有任何一个启用中的 Key（或启动时指定了 `--api-key`），`/v1/*` 就必须带 Key
-- 否则不需要 Key，适用于本机单用户场景
-- Key 可以通过以下任一方式传入：
-  - `Authorization: Bearer <key>`
-  - `x-api-key: <key>`（Anthropic 客户端使用）
-  - 查询参数 `?key=<key>`
+- 非回环监听始终要求鉴权，即使旧配置关闭了鉴权；没有可用 Key 时请求会被拒绝。仅回环监听可在未配置 Key 时免鉴权。
+- 使用请求头 `Authorization: Bearer <key>` 或 `x-api-key: <key>`（Anthropic 客户端使用）；不支持 URL 中的 Key。
 
 ## 模型闸门
 
@@ -196,7 +200,8 @@ Redis 仅开放 Compose 内部网络，数据由专用命名卷保存。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `QD_QUEUE_MAX_ROUNDS` | `6` | 上游排队（10605 / RESOURCE_LIMIT）时最多等待重试几轮 |
+| `QD_QUEUE_MAX_ROUNDS` | `3` | 上游排队（10605 / RESOURCE_LIMIT）时最多等待重试几轮 |
+| `QD_PRESTREAM_GRACE_SECS` | `25` | 首帧之前的静默窗口（秒）：期间不发心跳、不提交响应头，失败仍能以 HTTP 状态码返回；超过后开始保活 |
 | `QD_QUEUE_WAIT_MAX_SECS` | `180` | 单轮最多等待的秒数 |
 | `QD_QUEUE_WAIT_BUDGET_SECS` | `600` | 排队总共最多等待的秒数 |
 | `QD_QUEUE_WAIT_JITTER` | `2` | 每次排队等待额外加上 0 到 N 秒的随机抖动，避免多个客户端同时唤醒 |
@@ -225,13 +230,14 @@ Redis 仅开放 Compose 内部网络，数据由专用命名卷保存。
 | `QD_TOOL_RESULT_KEEP_TAIL` | `1` | `tail` 模式下保留完整的最后几条 |
 | `QD_TOOLCHOICE_NONE_DROPS_TOOLS` | `0` | 设为 `1` 时，`tool_choice="none"` 的请求会连同 `tools` 一起删掉（旧行为） |
 | `QD_KEEP_TOPLEVEL_IMAGES` | `0` | 设为 `1` 时，图片除了放在消息内容里，还会在请求体顶层再放两份（旧行为，仅供排查。会让多图请求的体积变成 3 倍） |
+| `QD_IDENTITY_GUARD` | `off` | 出站身份句守卫：中和第三方 Agent 品牌身份句，见下文「出站身份句守卫」 |
 
 ### Anthropic 入口
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `QD_ANTHROPIC_MSG_SYSTEM` | `inline` | `messages` 里的 system 消息如何处理：`inline` 原位改为 user 消息（保持缓存前缀稳定）；`merge` 合并到顶层 system（旧行为）；`drop` 丢弃 |
-| `QD_ANTHROPIC_THINKING` | `off` | 设为 `empty` 时输出带空 `signature` 的 thinking block（见下方安全判定标准）；支持在面板设置或按 API Key 单独覆盖 |
+| `QD_ANTHROPIC_THINKING` | 请求驱动 | `empty` 表示有思考内容时输出带空 `signature` 的兼容块，`off` 表示隐藏该块；两者均不改变上游思考档位。未设置时按有效请求意图决定；未指定或显式关闭则为 `off`。支持在面板设置或按 API Key 单独覆盖 |
 
 #### QD_ANTHROPIC_THINKING 安全启用判定标准
 
@@ -244,8 +250,9 @@ Redis 仅开放 Compose 内部网络，数据由专用命名卷保存。
 - **粒度覆盖优先级**：
   1. **按 API Key 覆盖**：在 API Key 配置中设置 `"anthropic_thinking": "empty" | "off"`；
   2. **面板全局设置**：在设置页面或 API 中切换 `anthropic_thinking`；
-  3. **进程级环境变量**：`QD_ANTHROPIC_THINKING=empty`（作为默认兜底）；
-  4. 缺省默认为 `off`。
+  3. **进程级环境变量**：`QD_ANTHROPIC_THINKING=empty|off`（作为默认兜底）；
+  4. **请求驱动**：以上都没设置时，`thinking.type=enabled/adaptive`、有效档位或正整数思考预算请求输出 `empty`；`thinking.type=disabled` 和有效档位 `none` 不请求输出；
+  5. 其余请求默认为 `off`。
 
 ### 账号与设备身份
 
@@ -284,9 +291,9 @@ Redis 仅开放 Compose 内部网络，数据由专用命名卷保存。
 | 看板「设置 → 联网工具」 | 总开关、后端及外部服务配置保存在 `accounts/settings.json`；点击「保存并应用」后，新请求立即生效 |
 | `QD_WEB_TOOLS=on/off` | 环境变量优先于面板开关 |
 | `QD_WEB_TOOLS_ROUNDS` | 代跑轮次上限，默认 3 |
-| `QD_WEB_TOOLS_BACKEND=local/qoder/external` | 可选强制覆盖面板后端，面板会显示并锁定该选择。未设置时使用面板保存的后端，默认 `local`。要恢复面板控制，移除此环境变量后重启一次 |
+| `QD_WEB_TOOLS_BACKEND=local/qoder/external` | 覆盖搜索后端。网页抓取选择「沿用搜索设置」时也会受影响。未设置时以面板为准，默认 `local` |
 
-面板中的三种后端：
+网页抓取可以独立选择「网关直接抓取」「Qoder 官方抓取」或「自定义 HTTP JSON 抓取」。默认是「沿用搜索设置」，旧配置继续按下表执行。
 
 | 选择 | 搜索 | 网页抓取 |
 |---|---|---|
@@ -318,11 +325,19 @@ Redis 仅开放 Compose 内部网络，数据由专用命名卷保存。
 
 在「请求与结果映射」中，可调整 GET/POST、查询参数名、结果数量参数名、固定 JSON 参数，以及结果列表、标题、链接、摘要的字段路径。例如某服务返回 `{"data":{"items":[{"name":"标题","link":"https://...","summary":"摘要"}]}}`，可设列表路径为 `data.items`、标题字段为 `name`、链接字段为 `link`、摘要字段为 `summary`。结果列表在根数组时路径留空；路径支持点分隔和数组数字下标，不执行表达式。GET 用 URL 查询参数，POST 用 JSON 请求体。
 
-各服务配置和密钥独立保存，切换不会共用另一家服务的密钥。面板 API 只返回专用密钥是否已设置；输入留空保留该服务旧密钥，勾选「清除当前服务已保存的密钥」才删除。密钥使用专用字段，不放在固定参数或 URL 中。配置保存在 `web_tools_backend`、`web_tools_external_provider` 和 `web_tools_external_profiles`。
+各服务配置和密钥独立保存，切换不会共用另一家服务的密钥。面板 API 只返回专用密钥是否已设置；同一来源（协议、主机和端口）下留空可保留旧密钥；来源变更时，留空会清除旧密钥。也可勾选「清除当前服务已保存的密钥」主动删除。密钥使用专用字段，不放在固定参数或 URL 中。配置保存在 `web_tools_backend`、`web_tools_external_provider` 和 `web_tools_external_profiles`。
 
 外部服务地址只能由面板管理员配置，模型不能选择服务地址、请求头或密钥。这里允许管理员指定的本地/私网搜索服务；模型请求的网页及搜索结果链接仍须经过公网限制。外部 API 不跟随重定向，不自动重试，不把认证转发给其他地址。超时 15 秒、JSON 响应最多 2 MiB。容器内 `localhost` 指容器自身；跨容器接入需共享 Docker 网络并使用服务名。
 
 预设协议参考：[SearXNG](https://docs.searxng.org/dev/search_api.html)、[Tavily](https://docs.tavily.com/documentation/api-reference/endpoint/search)、[Brave Search](https://api-dashboard.search.brave.com/api-reference/web/search/get)、[Serper](https://serper.dev/)。服务的可用性、密钥和用量规则由对应服务决定。
+
+### 自定义网页抓取
+
+在「网页抓取后端」选择「自定义 HTTP JSON 抓取」，填写**受信任的管理员配置服务**的完整接口地址，例如 `http://fetcher:8080/fetch`。默认以 JSON POST 发送 `{"url":"https://example.com/"}`，并读取 `text` 正文、可选的 `title` 和必填的 `final_url`。GET 使用查询参数。字段路径支持点分隔，例如 `data.markdown`。
+
+抓取密钥和搜索密钥分开保存。抓取服务地址的协议、主机或端口变更时，必须重新提供密钥，否则清除旧密钥。密钥使用专用字段，不放在固定参数或 URL 中。
+
+网关会检查提交的目标和服务报告的实际最终网址；缺少有效最终网址时不会接受正文。**这不控制远端连接**：抓取服务必须自行在连接时和每次重定向时只允许公网目标，并以出站网络策略阻止对私网、环回和链路本地地址的访问。不要接入无法保证这些约束的服务。网关不会跟随抓取 API 本身的重定向；JSON 响应最多 2 MiB，正文最多 20000 字。
 
 ### 可选的 Qoder 官方搜索 / 网页抓取（国内版 / 国际版）
 
@@ -330,7 +345,7 @@ Redis 仅开放 Compose 内部网络，数据由专用命名卷保存。
 QD_WEB_TOOLS=on QD_WEB_TOOLS_BACKEND=qoder python qoder_proxy.py
 ```
 
-也可直接通过面板选择「Qoder 官方搜索与抓取」并启用总开关。Docker Compose 的环境变量方式适合需要强制固定后端的部署。需要包含新增工具模块的源码或镜像；仅设置旧镜像的环境变量不会新增功能。
+也可直接通过面板选择「Qoder 官方搜索」，把网页抓取设为「沿用搜索设置」并启用总开关。Docker Compose 的环境变量方式适合需要强制固定后端的部署。需要包含新增工具模块的源码或镜像；仅设置旧镜像的环境变量不会新增功能。
 
 - 复用**当前这轮模型推理实际选中的账号**及其 COSY 签名。不会另选账号、跨区借用凭据，也不需要额外搜索 API Key、Node 或官方 CLI 进程。
 - 支持国内版和国际版公网账号，按当前推理账号的区域自动选择端点：国内版使用账号的 `gateway`，国际版使用 `https://center.qoder.sh`。国际版的 `QD_INTL_GATEWAY` 只覆盖推理地址，不改变官方工具地址；两个区域不互相借用账号或自动回退。
@@ -430,3 +445,20 @@ QD_TOOL_ECHO_MODE=lenient
 | `lenient` | **按正常完成收尾**并保留已产出的正文，本轮算完成、可直接继续；日志仍打 WARN、`最近请求` 里有一行 `lenient_tool_echo` 记录 |
 
 lenient 是**折中**：它把「整轮丢失」换成「这一轮没有工具调用、下一轮模型会重新发起」，代价是客户端不知道残片被丢弃了。上游修好输出形态后建议切回 strict。
+
+## 出站身份句守卫（`QD_IDENTITY_GUARD`）
+
+上游网关自 2026-11-23 起，对请求里特定的第三方 Agent 身份句做字面匹配，命中时返回 `10605/RESOURCE_LIMIT`（p1 队列、等待不放行）；这类请求实际上是硬拒绝，不是容量排队。已确认的形态是大小写敏感的 `You are 品牌名,` 与 `powered by 品牌名.`，实验记录见[风控与排队](risk-control-and-queueing.md)。
+
+开关默认关闭，两种方式开启：
+
+- 环境变量 `QD_IDENTITY_GUARD=1`。优先级最高；设置后面板里的开关变为只读。
+- 面板「设置 → 出站身份句守卫」，或 `accounts/settings.json` 里的 `"identity_guard": true`。
+
+开启后，网关在构造上游请求体时处理 `messages` 的全部文本（system、历史消息、多模态文本 part、`reasoning_content`）以及随请求出站的 `chat_context` 副本：命中片段只在标点前插入一个空格，例如 `You are ZCode,` → `You are ZCode ,`。品牌名与语序不变，其余文本逐字节不变，重复处理幂等。自家身份句 `You are Qoder,` 豁免，默认系统提示词与官方逐字节一致。
+
+需要注意：
+
+- 匹配的是字面形态，不区分来源：用户消息、工具结果里的同形文本（包括代码中的字符串字面量）同样会被插入空格。
+- 上游若改用语义识别或新增其他句式，需要重新评估规则；匹配不到的变体不会被处理。
+- 开关切换会改变出站文本，已有会话在上游的提示词缓存前缀会失效一次。

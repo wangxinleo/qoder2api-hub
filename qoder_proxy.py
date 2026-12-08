@@ -26,6 +26,7 @@ OpenAI 兼容接口。上游链路：
     python qoder_proxy.py --api-key sk-local  # require a bearer token
 """
 import argparse
+import getpass
 import copy
 import atexit
 import hashlib
@@ -52,12 +53,14 @@ import qoder_accounts
 import qoder_activity
 import qoder_agents
 import qoder_anthropic
+import qoder_anthropic_web
 
 # issue #116：把宿主日志注入 anthropic 模块（它自己只 import 标准库）
 import qoder_catalog
 import qoder_keepalive
 import qoder_images
 import qoder_cache
+import qoder_identity_guard
 import qoder_routing
 import qoder_admin
 import qoder_logpaths
@@ -73,7 +76,7 @@ from qoder_accounts import (get_realm_config, gateway_candidates,
                             local_vm_status)
 from pathlib import Path
 
-VERSION = "1.9.13-wangxinleo"
+VERSION = "1.10.7-wangxinleo"
 
 CURRENT_REALM = os.environ.get("QD_PROXY_DEFAULT_REALM", "cn")
 
@@ -509,6 +512,7 @@ USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "reasoning_tokens",
 # lives in accounts/settings.json, so a restart no longer forces a re-login.
 PANEL = qoder_settings.PanelSessions(lambda: ACCOUNTS_DIR)
 API_KEY_FILE_SET = False
+NETWORK_AUTH_REQUIRED = False
 
 
 def configured_keys():
@@ -522,6 +526,8 @@ def configured_keys():
 
 def auth_required():
     """Whether /v1 calls must present a key at all."""
+    if NETWORK_AUTH_REQUIRED:
+        return True
     if qoder_settings.auth_disabled(ACCOUNTS_DIR):
         return False
     if any(entry.get("enabled") for entry in configured_keys()):
@@ -686,7 +692,8 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
         row.update(fp)
     if session_trace:
         # Never serialize tenant identifiers, client conversation IDs or prompts.
-        for field in ("session_affinity", "upstream_session_id", "route_rule"):
+        for field in ("session_affinity", "upstream_session_id", "route_rule", "reasoning_intent",
+                      "resolved_is_generic"):
             if session_trace.get(field):
                 row[field] = session_trace[field]
         for field in ("output_content_chars", "output_reasoning_chars", "output_has_tool_call",
@@ -758,9 +765,9 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
         acc_tag = " acct=%s" % account[:8] if account else ""
         speed_tag = " %st/s" % row.get("tokens_per_sec", 0) \
             if row.get("tokens_per_sec") else ""
-        log("chat done: model=%s%s%s tokens=%d (in=%d out=%d)%s"
-            % (model, acc_tag, dur, t_tokens, fields.get("prompt_tokens", 0),
-               fields.get("completion_tokens", 0), speed_tag), tag="chat")
+        log("chat done: model=%r%s%s tokens=%d (in=%d out=%d reasoning_tokens=%d)%s"
+            % (str(model)[:120], acc_tag, dur, t_tokens, fields.get("prompt_tokens", 0),
+               fields.get("completion_tokens", 0), fields.get("reasoning_tokens", 0), speed_tag), tag="chat")
     except Exception:
         pass
     if session_trace and session_trace.get("output_code_without_tools"):
@@ -2590,7 +2597,13 @@ def runtime_settings_view():
         "api_key_masked": masked,
         "auth_required": auth_required(),
         "api_keys": keys,
+        "network_auth_required": NETWORK_AUTH_REQUIRED,
         "omit_default_system_prompt": qoder_settings.omit_default_system_prompt(ACCOUNTS_DIR),
+        # 出站身份句守卫（默认关）：中和第三方 Agent 品牌身份句，
+        # 规避上游 10605 品牌检测硬拒绝（见 qoder_identity_guard）
+        "identity_guard": qoder_identity_guard.guard_enabled(ACCOUNTS_DIR),
+        # "on" / "off" when QD_IDENTITY_GUARD pins the switch ("" = panel-controlled)
+        "identity_guard_env": qoder_identity_guard.env_override(),
         # limits 与保存分支同源：limits_data 返回**完整形状**（每个守卫都补齐
         # global/intl/cn，未设时全为 0/None），面板读到即可安全回显、再保存不会
         # 把已有阈值覆盖成默认值。
@@ -2926,11 +2939,15 @@ def merge_catalog(primary, realm=None):
     out = []
     seen = set()
 
+    supplements = getattr(qoder_catalog, "CATALOG_SUPPLEMENTS", {})
+
     def wanted(mid):
         if not is_chat_model(mid):
             return False
         if primary_keys is not None and mid not in primary_keys:
-            return False      # 静态独有、官方此刻未列出的条目不外塞
+            until = supplements.get(mid)
+            if until is None or time.time() >= until:
+                return False  # 静态独有、官方此刻未列出的条目不外塞
         return True
 
     for mid in order:
@@ -3158,6 +3175,17 @@ def resolve_request_model(model, realm=None):
     return "auto" if policy == "auto" else key
 
 
+def _chat_display_model(reported, ctx):
+    """A generic upstream 'auto' label is not a client model ID for a pinned catalog request."""
+    ctx = ctx or {}
+    requested = ctx.get("requested_model")
+    key = ctx.get("upstream_model_key")
+    if (reported == "auto" and isinstance(requested, str) and requested
+            and key and key != "auto" and qoder_catalog.is_known_upstream_key(key)):
+        return requested
+    return reported
+
+
 def _capture_model_identity(chunk, holder=None, usage_ctx=None):
     """Record only an explicit upstream chunk model, never the requested name."""
     actual = chunk.get("model") if isinstance(chunk, dict) else None
@@ -3167,6 +3195,10 @@ def _capture_model_identity(chunk, holder=None, usage_ctx=None):
         holder["resolved_model"] = actual
     if usage_ctx is not None:
         usage_ctx["resolved_model"] = actual
+        # Same judgement as the client-facing label: a generic label for a pinned
+        # catalog request is not a different model. The raw label stays in
+        # resolved_model; the marker only stops the panel drawing an arrow.
+        usage_ctx["resolved_is_generic"] = _chat_display_model(actual, usage_ctx) != actual
 
 
 # 离线合并结果的短 TTL memo（MAJOR：请求路径每请求一次磁盘 IO 的节流）。
@@ -3641,7 +3673,7 @@ def clean_chunk(raw):
             continue
         fc = delta.get("function_call")
         if fc is not None:
-            fc_empty = (not fc) if not isinstance(fc, dict) else (not fc.get("name"))
+            fc_empty = (not fc) if not isinstance(fc, dict) else not (fc.get("name") or fc.get("arguments"))
             if fc_empty:
                 delta.pop("function_call", None)
                 changed = True
@@ -3662,7 +3694,7 @@ def _strip_empty_fc(obj):
     changed = False
     if isinstance(obj, dict):
         fc = obj.get("function_call")
-        if isinstance(fc, dict) and not fc.get("name"):
+        if isinstance(fc, dict) and not (fc.get("name") or fc.get("arguments")):
             obj.pop("function_call", None)
             changed = True
         tc = obj.get("tool_calls")
@@ -3931,22 +3963,48 @@ def normalize_reasoning_effort(effort, meta):
     return best, "unsupported level %s -> %s" % (e, best)
 
 
-def requested_effort(payload):
-    """请求侧的**原始**思考档位（归一化之前），供 usage 记账与请求体构造共用。
-
-    取值顺序与 build_qoder_body 下发给上游时完全一致（同源，避免两处漂移）：
-    reasoning_effort -> reasoning.effort -> thinking.effort / thinking.level。
-    仅做提取，不做任何归一化或猜测；空值返回 None。
-    """
+def reasoning_request(payload):
+    """Return (requested level, intent); never infer a level from a token budget."""
     if not isinstance(payload, dict):
-        return None
-    effort = payload.get("reasoning_effort")
-    if not effort and isinstance(payload.get("reasoning"), dict):
-        effort = (payload.get("reasoning") or {}).get("effort")
-    if not effort and isinstance(payload.get("thinking"), dict):
-        # 兼容 thinking.effort / thinking_level 风格客户端
-        effort = (payload.get("thinking") or {}).get("effort")             or (payload.get("thinking") or {}).get("level")
-    return effort or None
+        return None, "absent"
+    extra = payload.get("extra_body")
+    for source in (payload, extra if isinstance(extra, dict) else {}):
+        reasoning, thinking = source.get("reasoning"), source.get("thinking")
+        r = reasoning if isinstance(reasoning, dict) else {}
+        t = thinking if isinstance(thinking, dict) else {}
+        kind = t.get("type")
+        if (thinking is False or source.get("enable_thinking") is False
+                or r.get("enabled") is False or kind == "disabled"):
+            return "none", "disabled"
+        levels = (source.get("reasoning_effort"), r.get("effort"),
+                  t.get("effort"), t.get("level"))
+        for level in levels:
+            if isinstance(level, str):
+                normalized = level.strip().lower()
+                if normalized in _EFFORT_OFF:
+                    return "none", "disabled"
+                if normalized in EFFORT_RANK:
+                    return normalized, "level"
+        budgets = (source.get("thinking_budget"), t.get("budget_tokens"), r.get("max_tokens"))
+        if any(type(value) is int and value > 0 for value in budgets):
+            found = "budget_unsupported"
+        elif (thinking is True or source.get("enable_thinking") is True
+              or r.get("enabled") is True or kind in ("enabled", "adaptive")):
+            found = "enabled_default"
+        elif (any(k in source for k in ("reasoning_effort", "thinking", "enable_thinking", "thinking_budget"))
+              or ("reasoning" in source and (not isinstance(reasoning, dict)
+                  or any(k in r for k in ("effort", "max_tokens", "enabled"))))):
+            found = "unrecognized"
+        else:
+            continue
+        # SDK-style extra_body is fallback only; never override top-level intent.
+        return None, found
+    return None, "absent"
+
+
+def requested_effort(payload):
+    """Return the normalized requested named effort, or None if none was specified."""
+    return reasoning_request(payload)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -3965,9 +4023,14 @@ def _update_allow_remote():
 
 
 def _is_loopback(host):
-    host = str(host or "")
-    return host in ("::1", "localhost") or host.startswith("127.") \
-        or host.startswith("::ffff:127.")
+    host = str(host or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
 # ---------------------------------------------------------------------------
@@ -6721,12 +6784,12 @@ def _sse_guard_unstructured_tool_echo(frames, allowed_names=None):
 def _sse_guard_empty_tool_turn(frames, allowed_names=None, audit=None):
     """No visible answer and no executable call is not successful completion.
 
-    Only tool-enabled requests opt in. Ordinary code examples are valid visible
-    answers and are never interpreted or executed as tools.
+    Ordinary code examples are valid visible answers and are never interpreted or
+    executed as tools, so a real answer is never touched. issue #181: the guard no
+    longer requires declared tools - an upstream turn with neither an answer nor an
+    executable call used to be reported as a successful stop, which clients such as
+    ZCode can only show as no text, no tool calls and no usage.
     """
-    if not allowed_names:
-        yield from frames
-        return
     visible, has_call, reasoning_chars, finish, seen = False, False, 0, None, False
     content_chars = 0
     content_prefix = ""
@@ -7288,9 +7351,22 @@ def build_qoder_body(payload, account, model_key, realm=None, conversation=None)
     # 追加真实会话
     body["messages"].extend(flat)
 
-    # 最新用户提示词（上游 chat_context 高亮 + business 会话名）
+    # 出站身份句守卫（2026-11-23 上游品牌检测对策，默认关）：命中
+    # "You are ZCode," / "powered by DeepSeek Harness." 等字面特征时做
+    # 最小字符级中和，避免被打入 p1 硬拒绝队列（10605/serviceAvailable=false）。
+    # 放在 flatten 之后：覆盖 system + 全部历史消息的文本 part。
+    if qoder_identity_guard.guard_enabled(ACCOUNTS_DIR):
+        body["messages"], _id_hits = qoder_identity_guard.neutralize_messages(
+            body["messages"])
+        if _id_hits:
+            log("identity guard: neutralized %d brand signature(s) in outbound "
+                "messages (upstream 10605 brand gate)" % _id_hits, tag="chat")
+
+    # 最新用户提示词（上游 chat_context 高亮 + business 会话名）。
+    # 必须从守卫处理后的 body["messages"] 取，不能回读 flat：chat_context 的
+    # 两个文本副本随同一个请求出站，否则最新一条用户消息里的身份句会以原文漏出。
     prompt = ""
-    for m in reversed(flat):
+    for m in reversed(body["messages"]):
         if m["role"] == "user" and m.get("content"):
             _c = m["content"]
             if isinstance(_c, list):
@@ -7694,6 +7770,12 @@ TRANSIENT_MAX_RETRIES = 2          # 同账号额外重试次数（1s、2s 退�
 QUEUE_MAX_ROUNDS = int(os.environ.get("QD_QUEUE_MAX_ROUNDS") or 3)
 QUEUE_WAIT_MAX_SECS = int(os.environ.get("QD_QUEUE_WAIT_MAX_SECS") or 180)
 QUEUE_WAIT_BUDGET_SECS = int(os.environ.get("QD_QUEUE_WAIT_BUDGET_SECS") or 600)
+# issue #181: grace window before the first byte. No heartbeat and no committed
+# response header inside it, so fast failures (queue / quota / model rejection)
+# can still be reported as an HTTP status every client can display. Past it the
+# upstream is merely slow (40-70 s first byte on long context) and the stream is
+# committed so proxies do not drop the idle connection.
+PRESTREAM_GRACE_SECS = float(os.environ.get("QD_PRESTREAM_GRACE_SECS") or 25)
 QUEUE_WAIT_JITTER_SECS = float(os.environ.get("QD_QUEUE_WAIT_JITTER") or 2.0)
 
 # issue #87：排队「可见」还是「快速失败」——
@@ -7819,44 +7901,39 @@ def queue_mode():
     return QUEUE_MODE
 
 
-QUEUE_MSG_WAIT_ZH = "上游模型排队中（10605 / RESOURCE_LIMIT）：已等待 %d 秒，仍在队列中"
-QUEUE_MSG_FAIL_ZH = ("上游模型排队超时（已等待 %d 秒，上限 %d 秒）：请稍后重试，"
-                     "请按建议退避；持续排队原因未确认，不应无限重试或据此判定账号正常/风控。")
+def _is_empty_upstream(holder):
+    """True only when aggregate_stream saw no upstream chunk at all (issue #178).
 
-
-def visible_queue_acquire(seed_exc, reopen, emit, budget_secs=None, started=None):
-    """visible 模式（issue #87）：在**已建立的流**里等待排队并持续报告进度。
-
-    - emit("queue", info)   ：每轮发一次排队状态（客户端可见「已等待 Ns」）
-    - emit("timeout", info) ：超出预算，info 里有中文原因
-    - emit("error", info)   ：排队后重试遇到其它错误
-    返回 reopen() 的结果；超预算或失败返回 None（调用方负责收尾）。
+    Such a stream must not be reported as a successful completion with no
+    content. Only an explicit zero count counts; anything else (older callers,
+    missing key) keeps the previous behaviour.
     """
-    budget = int(QUEUE_WAIT_BUDGET_SECS if budget_secs is None else budget_secs)
-    start = (time.time() - float(getattr(seed_exc, "waited", 0) or 0)
-             if started is None else started)
-    exc = seed_exc
-    while True:
-        waited = int(max(0, time.time() - start))
-        emit("queue", {"queued": True, "waited_seconds": waited,
-                       "wait_seconds": int(exc.retry_after),
-                       "budget_seconds": budget,
-                       "message": QUEUE_MSG_WAIT_ZH % waited})
-        if time.time() + exc.retry_after > start + budget:
-            emit("timeout", {"waited_seconds": waited, "budget_seconds": budget,
-                             "code": "upstream_queued",
-                             "message": QUEUE_MSG_FAIL_ZH % (waited, budget)})
-            return None
-        time.sleep(min(int(exc.retry_after), 60) + 1
-                   + random.uniform(0, QUEUE_WAIT_JITTER_SECS))
-        try:
-            return reopen()
-        except UpstreamQueued as exc2:
-            exc = exc2
-        except Exception as exc3:
-            emit("error", {"message": "排队等待后重试失败：%s" % str(exc3)[:160],
-                           "code": "upstream_queued_retry_failed"})
-            return None
+    return isinstance(holder, dict) and holder.get("chunks_seen") == 0
+
+
+def _peek_or_none(iterator):
+    """First item of an iterator, or None when it yields nothing.
+
+    The caller keeps consuming the same iterator afterwards, so an upstream
+    error raised while reading the first item surfaces exactly where it did
+    before (issue #178).
+    """
+    try:
+        return next(iterator)
+    except StopIteration:
+        return None
+
+
+def _prepend(first, rest):
+    yield first
+    for item in rest:
+        yield item
+
+
+EMPTY_UPSTREAM_STREAM_MESSAGE = (
+    "上游没有返回任何内容（空流），本轮未完成。请稍后重试；若持续出现，"
+    "请核对账号额度、模型与网关运行日志中的上游错误。")
+
 
 
 class UpstreamQueued(UpstreamStatus):
@@ -8011,10 +8088,31 @@ _REQUEST_FAULT_MARKERS = ("invalid_parameter_error", "invalid_request_error",
                           '"Range of ') + _CONTENT_POLICY_MARKERS
 
 
+def _is_upstream_model_rejection(code, detail):
+    """Recognize the explicit provider model-resolution error, not arbitrary text."""
+    if _to_int_status(code) not in (400, 404):
+        return False
+    if isinstance(detail, str):
+        try:
+            detail = json.loads(detail)
+        except ValueError:
+            return False
+    if not isinstance(detail, dict):
+        return False
+    error = detail.get("error", detail)
+    if not isinstance(error, dict):
+        return False
+    return ("provider_error" in (error.get("code"), error.get("type"))
+            and str(error.get("message") or "").strip().casefold() == "cannot find model")
+
+
+_MODEL_REJECTION_DETAIL = '{"code":"provider_error","message":"Cannot find model"}'
+
+
 def _is_request_fault(code, detail):
     """请求自身的确定性错误（413 出站超限/参数非法/内容审核）：换号不改变结果。"""
-    return code == 413 or any(m in (detail or "")
-                              for m in _REQUEST_FAULT_MARKERS)
+    return (code == 413 or _is_upstream_model_rejection(code, detail)
+            or any(m in (detail or "") for m in _REQUEST_FAULT_MARKERS))
 
 
 def _is_image_conversion_timeout(detail):
@@ -8045,7 +8143,8 @@ def _is_transient_upstream(code, detail):
     detail = detail or ""
     if code in (401, 403, 429):
         return False        # 凭证/频控各自有专门处理路径，不属瞬时重试类
-    if any(m in detail for m in _CLIENT_FAULT_MARKERS):
+    if (_is_upstream_model_rejection(code, detail)
+            or any(m in detail for m in _CLIENT_FAULT_MARKERS)):
         return False
     if code in TRANSIENT_HTTP_CODES or code >= 500:
         return True
@@ -8185,10 +8284,15 @@ def tool_echo_mode():
     return val if val in ("strict", "lenient") else TOOL_ECHO_MODE
 
 
-def anthropic_thinking_mode(key_entry=None):
+def anthropic_thinking_mode(key_entry=None, payload=None):
     """Anthropic 入口 thinking block 输出策略（issue #146）：empty | off。
 
-    优先级：1) 每 Key 覆盖  2) 面板全局设置  3) 环境变量 QD_ANTHROPIC_THINKING  4) off。
+    优先级：1) 每 Key 覆盖  2) 面板全局设置  3) 环境变量 QD_ANTHROPIC_THINKING
+    4) 请求显式要求思考 -> empty  5) off。
+
+    第 4 条是「请求驱动」：客户端带了 thinking:enabled/adaptive 或
+    output_config.effort 时，按它的意图输出空签名 thinking block；显式
+    off（Key/面板/环境变量）仍然优先，便于强制关闭。
     """
     if isinstance(key_entry, dict):
         key_mode = str(key_entry.get("anthropic_thinking") or "").strip().lower()
@@ -8201,7 +8305,12 @@ def anthropic_thinking_mode(key_entry=None):
     if panel_mode in ("empty", "off"):
         return panel_mode
     env_mode = (os.environ.get("QD_ANTHROPIC_THINKING") or "").strip().lower()
-    return env_mode if env_mode in ("empty",) else "off"
+    if env_mode in ("empty", "off"):
+        return env_mode
+    if payload is not None and qoder_anthropic.wants_thinking(payload):
+        return "empty"
+    return "off"
+
 
 def _neutralize_auth_codes(text):
     """把文字里独立出现的 401/403 改写成 HTTP_401/HTTP_403（issue #137）。"""
@@ -8230,6 +8339,11 @@ def friendly_upstream_error(code, detail):
     except Exception:
         code_i = 502
     _safe = _neutralize_auth_codes(detail)
+    if _is_upstream_model_rejection(code_i, detail):
+        return ("上游拒绝解析本次请求的模型（Cannot find model）。网关没有自动重试或轮换账号；"
+                "请核对 /v1/models 中的模型 ID、实际出口和客户端请求配置。"
+                "本错误本身不能证明模型下线或特定输入触发了上游规则。",
+                "upstream_model_rejected")
     if _is_image_conversion_timeout(detail):
         return ("上游图片转换超时 (HTTP %s)：图片转换服务在时限内未完成。"
                 "这不是 Key 失效；网关保留图片，限制自动重试且不冷却/轮换账号。"
@@ -8383,8 +8497,8 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
         return
     status_int = _to_int_status(getattr(exc, "status", 502))
     detail = getattr(exc, "detail", "") or ""
-    # 图片转换是 provider 的请求处理阶段，不是账号健康信号。
-    if _is_image_conversion_timeout(detail):
+    # 请求形态或图片转换失败均不是账号健康信号。
+    if _is_upstream_model_rejection(status_int, detail) or _is_image_conversion_timeout(detail):
         return
     # issue #71：排队**不是账号问题**——必须在解绑会话/冷却之前短路，
     # 否则单号池会被打成「no usable account」，面板看起来就是凭证失效。
@@ -8753,6 +8867,8 @@ def should_retry_envelope(exc, emitted_bytes, attempt, usage_ctx=None):
         return False
     if emitted_bytes:
         return False
+    if _is_upstream_model_rejection(getattr(exc, "status", 502), getattr(exc, "detail", "")):
+        return False
     if _is_image_conversion_timeout(getattr(exc, "detail", "")):
         # Only one reopen before output; do not multiply slow conversions by pool size.
         return attempt < min(1, TRANSIENT_MAX_RETRIES) and _take_image_retry(usage_ctx)
@@ -9085,11 +9201,9 @@ WEB_TOOLS_MAX_ROUNDS = int(os.environ.get("QD_WEB_TOOLS_ROUNDS") or 3)
 
 def web_tools_enabled():
     """是否开启本地 web 工具：QD_WEB_TOOLS 优先，其次面板持久化开关。"""
-    raw = str(os.environ.get("QD_WEB_TOOLS") or "").strip().lower()
-    if raw in ("1", "on", "true", "yes", "enable", "enabled"):
-        return True
-    if raw in ("0", "off", "false", "no", "disable", "disabled"):
-        return False
+    enabled_env, _, _ = qoder_settings.web_tools_environment()
+    if enabled_env is not None:
+        return enabled_env
     try:
         return qoder_settings.web_tools_enabled(ACCOUNTS_DIR)
     except Exception:
@@ -9100,10 +9214,12 @@ def web_tools_settings_view():
     """Panel-only configuration view: API keys are never returned."""
     import qoder_external_web
     config = qoder_settings.web_tools_config(ACCOUNTS_DIR)
-    backend_env = (os.environ.get("QD_WEB_TOOLS_BACKEND") or "").strip().lower()
+    _, enabled_env, backend_env = qoder_settings.web_tools_environment()
     return {"web_tools_backend": backend_env or config["backend"],
             "web_tools_backend_env": backend_env,
-            "web_tools_enabled_env": (os.environ.get("QD_WEB_TOOLS") or "").strip().lower(),
+            "web_tools_enabled_env": enabled_env,
+            "web_fetch_backend": config["fetch_backend"],
+            "web_fetch_external": qoder_external_web.public_profile(config["external_fetch"]),
             "web_tools_external": qoder_external_web.public_profile(config["external"]),
             "web_tools_external_profiles": {name: qoder_external_web.public_profile(profile)
                 for name, profile in config["external_profiles"].items()}}
@@ -9140,12 +9256,14 @@ def rewrite_web_tools(tools, names):
     return out
 
 
-def _chat_chunks(obj, model):
+def _chat_chunks(obj, model, *, chat_display=False):
     """把聚合好的 chat 对象摊成 SSE 分片（web 工具路径用：内容是整段回放）。"""
     obj = obj or {}
     choice = (obj.get("choices") or [{}])[0]
     message = choice.get("message") or {}
     reported_model = obj.get("resolved_model") if "resolved_model" in obj else obj.get("model") or model
+    if chat_display and reported_model:
+        reported_model = obj.get("model") or reported_model
     base = {"id": obj.get("id") or "chatcmpl-web", "object": "chat.completion.chunk",
             "created": int(obj.get("created") or time.time()),
             "model": reported_model or ""}
@@ -9166,9 +9284,25 @@ def _chat_chunks(obj, model):
     yield tail
 
 
-def _chat_chunks_iter(obj, model):
-    for chunk in _chat_chunks(obj, model):
+def _chat_chunks_iter(obj, model, *, chat_display=False):
+    for chunk in _chat_chunks(obj, model, chat_display=chat_display):
         yield ("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+
+def _inference_realm(model, target_realm, allowed_uids):
+    realm = target_realm or detect_model_realm(model) or CURRENT_REALM
+    owner = exclusive_realm(model)
+    if owner and realm != owner:
+        raise UpstreamStatus(400, "model is only available in realm '%s'; refusing cross-realm fallback" % owner)
+    if target_realm:
+        return realm
+    if POOL and allowed_uids is not None:
+        other = "intl" if realm == "cn" else "cn"
+        if (not owner and POOL.count_ready(realm, model=model, allowed_uids=allowed_uids) == 0
+                and POOL.count_ready(other, model=model, allowed_uids=allowed_uids) > 0):
+            return other
+        return realm
+    return fallback_realm_by_accounts(realm, model)
 
 
 def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
@@ -9218,27 +9352,11 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
     if only_account is not None and not target_realm:
         # issue #86：钉死账号时区域跟随该账号（自动路由可能把它换掉）
         target_realm = getattr(only_account, "realm", "") or None
-    realm = target_realm or detect_model_realm(model) or CURRENT_REALM
-    owner = exclusive_realm(model)
-    if owner and realm != owner:
-        raise UpstreamStatus(400, "model is only available in realm '%s'; refusing cross-realm fallback" % owner)
-    if not target_realm:
-        # 步2：只在**用户没显式指定**时，按账号可用性兜底换区
-        if POOL and allowed_uids is not None:
-            other = "intl" if realm == "cn" else "cn"
-            if (POOL.count_ready(realm, model=model, allowed_uids=allowed_uids) == 0
-                    and POOL.count_ready(other, model=model, allowed_uids=allowed_uids) > 0
-                    and not exclusive_realm(model)):
-                realm = other
-        else:
-            realm = fallback_realm_by_accounts(realm, model)
-        if realm != CURRENT_REALM:
-            # #26：换区可见（覆盖所有自动路径：独占表 / 清单驱动 / 账号回退）
-            log("request routed to realm %s (default=%s, model=%r)"
-                % (realm, CURRENT_REALM, model), tag="realm")
-            if usage_ctx is not None:
-                # 确定性原因 → 面板直接显示，不必自己推断
-                usage_ctx["realm_reason"] = auto_realm_reason(model, realm)
+    realm = _inference_realm(model, target_realm, allowed_uids)
+    if not target_realm and realm != CURRENT_REALM:
+        log("request routed to realm %s (default=%s, model=%r)"
+            % (realm, CURRENT_REALM, model), tag="realm")
+        usage_ctx["realm_reason"] = auto_realm_reason(model, realm)
     try:
         model_key = resolve_request_model(model, realm=realm)
     except ValueError as exc:
@@ -9255,7 +9373,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
     if usage_ctx is not None:
         # 实际下发档位直接取自请求体（build_qoder_body 只在 norm 非 None 时写入），
         # 与真实出站内容同源，不做二次推算。
-        usage_ctx["effort_requested"] = requested_effort(payload)
+        usage_ctx["effort_requested"], usage_ctx["reasoning_intent"] = reasoning_request(payload)
         usage_ctx["effort"] = (body_obj.get("parameters") or {}).get(
             "reasoning_effort")
         # #26：本次实际出口（自动路由后可能与请求开始时不同）—— 调用方据此
@@ -9404,6 +9522,19 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 except Exception:
                     pass
                 last_exc = exc
+                if _is_upstream_model_rejection(exc.code, detail):
+                    detail = exc.qoder_detail = _MODEL_REJECTION_DETAIL
+                    exc.close()
+                    # Keep request text and raw provider data out of this diagnostic.
+                    log("upstream model rejected: status=%s realm=%s messages=%d tools=%d images=%d"
+                        % (exc.code, realm, len(body_obj.get("messages") or []),
+                           len(body_obj.get("tools") or []),
+                           sum(1 for msg in body_obj.get("messages") or []
+                               for part in (msg.get("content") if isinstance(msg.get("content"), list) else [])
+                               if isinstance(part, dict) and part.get("type") == "image_url")),
+                        level="WARN", tag="chat")
+                    # Break to the common lease release and request-fault path.
+                    break
                 # issue #38：上游排队 -> 等放行后重试同一账号（不把排队 JSON
                 # 交给客户端）。仅在预算与单轮上限内等待；超出即按原错误走
                 # 既有分类（fail-open 语义不变）。
@@ -9857,7 +9988,7 @@ def note_inner_upstream_error(obj, status=None):
     return kind
 
 
-def iter_inner_sse(resp, holder=None):
+def iter_inner_sse(resp, holder=None, *, chat_display=False):
     """把上游 SSE 信封流解包成标准 OpenAI chunk 的 "data: ..." 行。
 
     上游帧形态：
@@ -9891,6 +10022,8 @@ def iter_inner_sse(resp, holder=None):
         status = outer.get("statusCodeValue")
         body = outer.get("body")
         if status not in (None, 200, "200"):
+            if _is_upstream_model_rejection(status, body):
+                raise UpstreamStatus(status, _MODEL_REJECTION_DETAIL)
             note_queue_observation(scope, body)
             limit = 8192 if holder and holder.get("_queue_probe_once") else 400
             raise UpstreamStatus(status, body if isinstance(body, str)
@@ -9904,7 +10037,10 @@ def iter_inner_sse(resp, holder=None):
         except Exception:
             continue
         if isinstance(inner, dict):
-            _capture_model_identity(inner, holder, getattr(resp, "_qd_model_audit", None))
+            if isinstance(inner.get("error"), dict) and _is_upstream_model_rejection(400, inner):
+                raise UpstreamStatus(400, _MODEL_REJECTION_DETAIL)
+            audit = getattr(resp, "_qd_model_audit", None)
+            _capture_model_identity(inner, holder, audit)
             # Hosted orchestration must reject explicit errors even when a stop
             # frame precedes/follows them. Do not log or expose raw error bodies,
             # execute their tool calls, or replay an already established request.
@@ -9923,9 +10059,14 @@ def iter_inner_sse(resp, holder=None):
                 note_queue_observation(scope, success=True)
                 if holder is not None:
                     holder["_upstream_finished"] = True
-            if holder is not None and inner.get("usage") \
-                    and not holder.get("usage"):
-                holder["usage"] = inner["usage"]
+            inner_usage = inner.get("usage")
+            if (holder is not None and isinstance(inner_usage, dict)
+                    and inner_usage and not holder.get("usage")):
+                holder["usage"] = inner_usage
+            if chat_display and not inner.get("error"):
+                label = _chat_display_model(inner.get("model"), audit)
+                if label != inner.get("model"):
+                    body = json.dumps(dict(inner, model=label), ensure_ascii=False)
         cleaned = clean_chunk(body)
         if not cleaned:
             continue
@@ -9943,6 +10084,8 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None,
     content, reasoning, finish = [], [], None
     tool_calls_map = {}
     usage = holder.get("usage") if holder else None
+    # issue #178：上游一条 chunk 都没有 = 空流，调用方据此拒绝按成功收尾。
+    holder["chunks_seen"] = 0
     started = time.time()
     first_chunk_at = None
     created = None
@@ -9957,6 +10100,7 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None,
             continue
         if not isinstance(chunk, dict):
             continue
+        holder["chunks_seen"] += 1
         if first_chunk_at is None:
             first_chunk_at = time.time()
         if chunk.get("id"):
@@ -9965,12 +10109,19 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None,
             model = chunk["model"]
         if chunk.get("created"):
             created = chunk["created"]
-        if chunk.get("usage"):
-            usage = chunk["usage"]
-            if holder is not None:
-                holder["usage"] = usage
+        chunk_usage = chunk.get("usage")
+        if isinstance(chunk_usage, dict) and chunk_usage:
+            usage = holder["usage"] = chunk_usage
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
+            reason = choice.get("finish_reason")
+            if require_terminal and reason == "function_call":
+                reason = "tool_calls"
+            if require_terminal and finish is not None:
+                if (reason and reason != finish) or any(delta.get(field) for field in (
+                        "content", "reasoning_content", "tool_calls", "function_call")):
+                    raise UpstreamStatus(502, "upstream sent additional output after a terminal chunk")
+                continue
             if delta.get("content"):
                 _c = delta["content"]
                 if isinstance(_c, str):
@@ -10009,7 +10160,7 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None,
                         entry["function"]["arguments"] = \
                             (entry["function"]["arguments"] or "") + fn_args
             fc = delta.get("function_call")
-            if fc and isinstance(fc, dict) and fc.get("name"):
+            if isinstance(fc, dict) and (fc.get("name") or fc.get("arguments")):
                 idx = 0
                 if idx not in tool_calls_map:
                     tool_calls_map[idx] = {
@@ -10024,8 +10175,8 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None,
                         entry["function"]["name"] = fc["name"]
                     if fc.get("arguments"):
                         entry["function"]["arguments"] += fc["arguments"]
-            if choice.get("finish_reason"):
-                finish = choice["finish_reason"]
+            if reason:
+                finish = reason
 
     if require_terminal and finish not in ("stop", "tool_calls", "function_call",
                                            "length", "content_filter"):
@@ -10151,23 +10302,32 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None,
     if not tool_calls_map:
         _raise_unstructured_tool_echo(message.get("content") or "", allowed_names)
     # Never erase native calls into successful empty completion.
-    if any(not (v.get("function") or {}).get("name") for v in tool_calls_map.values()):
-        raise EmptyToolEcho(0, "missing_tool_name")
-    for entry in tool_calls_map.values():
-        args = (entry.get("function") or {}).get("arguments") or ""
-        if args.strip():
+    if require_terminal and finish == "content_filter":
+        tool_calls_map.clear()
+    for index, entry in list(tool_calls_map.items()):
+        function = entry.get("function") or {}
+        args = function.get("arguments") or ""
+        fault = "missing_tool_name" if not function.get("name") else None
+        if args.strip() and not fault:
             try:
                 json.loads(args)
             except (ValueError, TypeError):
-                raise EmptyToolEcho(len(args), "truncated_arguments")
+                fault = "truncated_arguments"
+        if fault:
+            if require_terminal and finish == "length":
+                # A truncated call is not executable. Retain the actual length
+                # terminal and any other calls with complete inputs.
+                del tool_calls_map[index]
+            else:
+                raise EmptyToolEcho(len(args), fault)
     if tool_calls_map:
         ordered = [tool_calls_map[k] for k in sorted(tool_calls_map.keys())]
         message["tool_calls"] = ordered
-        if finish in ("stop", None):
+        if finish in ("stop", "function_call", None):
             finish = "tool_calls"
-    elif finish == "tool_calls":
+    elif finish in ("tool_calls", "function_call"):
         raise EmptyToolEcho(0, "missing_tool_call")
-    if (allowed_names and not tool_calls_map and not message.get("content", "").strip()
+    if (not tool_calls_map and not message.get("content", "").strip()
             and finish not in ("length", "content_filter")):
         raise EmptyToolEcho(0, "reasoning_only" if reasoning else "empty_tool_turn")
     out = {
@@ -10673,14 +10833,13 @@ def responses_to_chat(payload, hosted_web=False):
             chat[key] = payload[key]
     if payload.get("max_output_tokens") is not None:
         chat["max_tokens"] = payload["max_output_tokens"]
-    effort = None
+    for key in ("reasoning", "reasoning_effort", "thinking", "thinking_budget", "enable_thinking", "extra_body"):
+        if key in payload:
+            chat[key] = payload[key]
+    # Responses historically gives reasoning.effort priority over its top-level alias.
     reasoning = payload.get("reasoning")
-    if isinstance(reasoning, dict):
-        effort = reasoning.get("effort")
-    if not effort:
-        effort = payload.get("reasoning_effort")
-    if effort:
-        chat["reasoning_effort"] = effort
+    if isinstance(reasoning, dict) and reasoning.get("effort"):
+        chat["reasoning_effort"] = reasoning["effort"]
     # issue #127：工具清单可能分两处（顶层 tools + input 里的 additional_tools），
     # 且可能包在 type:"namespace" 容器里。先合并再展平，最后才做类型过滤。
     _raw_tools = _responses_tool_declarations(payload)
@@ -11424,6 +11583,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
         except Exception:
             pass
+        # Do not log a raw request target: even unsupported credential
+        # parameters can contain secrets copied from an older client or script.
+        if args and isinstance(args[0], str) and "?" in args[0]:
+            first = args[0].split(" ", 2)
+            if len(first) == 3:
+                first[1] = first[1].split("?", 1)[0]
+                args = (" ".join(first), *args[1:])
         log(fmt % args)
 
     def _sse_begin(self):
@@ -11477,57 +11643,30 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self._chunked = False
 
-    def _queue_notice(self, flavor, info):
-        """排队提示帧（issue #87 visible 模式）。
+    def _wait_for_upstream_retry(self, seconds):
+        """重开上游前的退避等待（瞬时错误，issue #178）。
 
-        先用 SSE 注释心跳保活，再发一条**客户端可读**的排队状态：
-        chat 走 `qoder_queue` 字段；responses 走 `response.qoder_queue` 事件；
-        anthropic 走 `ping` 事件（带 qoder_queue 附加字段，客户端会忽略未知键）。
+        还没提交响应时静默等待，保住 HTTP 状态码这条所有客户端都能显示的通道；
+        已经提交（心跳保活先开了流）则每 5 秒发一次心跳，避免客户端或中间代理
+        按空闲掐断连接。返回 False 表示等待期间客户端已断开，此时不应再发上游请求。
         """
-        self._sse_write(b": ping\n\n")
-        body = json.dumps(info, ensure_ascii=False)
-        if flavor == "anthropic":
-            self._sse_write(("event: ping\ndata: "
-                             + json.dumps({"type": "ping", "qoder_queue": info},
-                                          ensure_ascii=False) + "\n\n").encode("utf-8"))
-        elif flavor == "responses":
-            self._sse_write(("event: response.qoder_queue\ndata: "
-                             + json.dumps({"type": "response.qoder_queue",
-                                           "sequence_number": 0,
-                                           "qoder_queue": info},
-                                          ensure_ascii=False) + "\n\n").encode("utf-8"))
-        else:
-            self._sse_write(("data: " + json.dumps(
-                {"id": "chatcmpl-qoder-queue",
-                 "object": "chat.completion.chunk",
-                 "created": int(time.time()),
-                 "model": info.get("model") or "",
-                 "choices": [{"index": 0, "delta": {"content": ""},
-                              "finish_reason": None}],
-                 "qoder_queue": info}, ensure_ascii=False) + "\n\n").encode("utf-8"))
-
-    def _queue_error_frame(self, flavor, message, waited, budget):
-        """排队超预算（visible 模式）：给明确的中文错误，而不是静默断开。"""
-        info = {"message": message, "waited_seconds": int(waited),
-                "budget_seconds": int(budget), "code": "upstream_queued"}
-        if flavor == "anthropic":
-            self._sse_write(("event: error\ndata: " + json.dumps(
-                {"type": "error", "error": {"type": "overloaded_error",
-                                            "message": message},
-                 "qoder_queue": info}, ensure_ascii=False) + "\n\n").encode("utf-8"))
-        elif flavor == "responses":
-            self._sse_write(("event: response.failed\ndata: " + json.dumps(
-                {"type": "response.failed",
-                 "response": {"status": "failed",
-                              "error": {"code": "upstream_queued",
-                                        "message": message}},
-                 "qoder_queue": info}, ensure_ascii=False) + "\n\n").encode("utf-8"))
-        else:
-            self._sse_write(("data: " + json.dumps(
-                {"error": {"message": message, "type": "upstream_queued",
-                           "code": 503}, "qoder_queue": info},
-                ensure_ascii=False) + "\n\n").encode("utf-8"))
-            self._sse_write(b"data: [DONE]\n\n")
+        try:
+            seconds = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            seconds = 0.0
+        try:
+            if not getattr(self, "_chunked", False):
+                time.sleep(seconds)
+                return True
+            whole, rest = divmod(seconds, 5.0)
+            for _ in range(int(whole)):
+                time.sleep(5.0)
+                self._sse_write(b": ping\n\n")
+            if rest:
+                time.sleep(rest)
+            return True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return False
 
     def _json(self, code, obj, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -11548,11 +11687,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _error(self, code, message, err_type="server_error", retry_after=None):
+    def _error(self, code, message, err_type="server_error", retry_after=None, *, close_connection=False):
         code = _client_error_status(code, err_type)   # issue #137
-        extra = {"Retry-After": int(retry_after)} if retry_after else None
+        extra = {"Retry-After": int(retry_after)} if retry_after else {}
+        if close_connection:
+            extra["Connection"] = "close"
         self._json(code, {"error": {"message": message, "type": err_type,
-                                    "code": code}}, extra_headers=extra)
+                                    "code": code}}, extra_headers=extra or None)
 
     def _unknown_path_error(self, path):
         """404，并针对最常见的「接入地址填错」给出可执行提示。
@@ -11623,22 +11764,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _supplied_key(self):
-        """The key the caller presented, from the header or the ?key= query."""
+        """Read inference credentials from headers only, never a URL."""
         supplied = (self.headers.get("Authorization") or "").removeprefix(
             "Bearer ").strip()
         if supplied:
             return supplied
         # Anthropic 客户端（Claude Code 等）用 x-api-key 头，而不是
         # Authorization: Bearer —— 漏掉这一路回退会让 /v1/messages 全量 401。
-        anthropic_key = (self.headers.get("x-api-key") or "").strip()
-        if anthropic_key:
-            return anthropic_key
-        # 浏览器顶层导航无法设置头，所以 ?key= 也接受（看板跨设备打开用）。
-        try:
-            query = parse_qs(urlparse(self.path).query)
-            return (query.get("key") or [""])[0].strip()
-        except Exception:
-            return ""
+        return (self.headers.get("x-api-key") or "").strip()
 
     def _key_ok(self):
         """True when the request carries a right key (or no key is needed)."""
@@ -11757,7 +11890,12 @@ class Handler(BaseHTTPRequestHandler):
         if self._key_ok():
             _CLIENT_CTX.key_entry = getattr(self, "key_entry", None)
             return True
-        self._error(401, "invalid api key", "invalid_request_error")
+        if getattr(self, "command", None) == "POST":
+            # The request body has not been consumed. Do not parse it as the
+            # next request line on a persistent connection.
+            self._error(401, "invalid api key", "invalid_request_error", close_connection=True)
+        else:
+            self._error(401, "invalid api key", "invalid_request_error")
         return False
 
     # ---- web panel access ----
@@ -11770,7 +11908,11 @@ class Handler(BaseHTTPRequestHandler):
         return (self.headers.get("X-Panel-Token") or "").strip()
 
     def _panel_ok(self):
-        return PANEL.valid(self._panel_token())
+        token = self._panel_token()
+        if not token:
+            return False
+        binding = qoder_settings.panel_password_binding(ACCOUNTS_DIR)
+        return bool(binding and PANEL.valid(token, binding))
 
     def _client_is_loopback(self):
         """agents 写配置只信 loopback：改的是网关本机的文件。"""
@@ -11854,7 +11996,7 @@ class Handler(BaseHTTPRequestHandler):
                 "authenticated": self._panel_ok(),
             }
             info["api_key_set"] = bool(API_KEY)
-            return self._json(200, info)
+            return self._json(200, info, extra_headers={"Cache-Control": "no-store"})
         if path in ("/ping", "/healthz", "/livez", "/readyz"):
             # 极简探活端点：**不需要面板密码/API Key、不查账号池**。
             # 客户端/守护脚本常用 GET /ping 判活，之前返回 404 会被判成
@@ -11980,7 +12122,7 @@ class Handler(BaseHTTPRequestHandler):
                 "realm": CURRENT_REALM,
                 "accounts": len(POOL.accounts) if POOL else 0,
                 "accounts_ready": POOL.count_ready() if POOL else 0,
-                "api_key_required": bool(API_KEY),
+                "api_key_required": auth_required(),
                 "risk": risk_snapshot(),
                 "queue_observation": queue_observation_snapshot(),
                 "env": env_report(),
@@ -12316,8 +12458,12 @@ class Handler(BaseHTTPRequestHandler):
             realm = (query.get("realm") or [None])[0] or None
             if realm not in ("intl", "cn"):
                 realm = None
-            include_secrets = (query.get("secrets") or ["1"])[0] \
-                not in ("0", "false", "no")
+            # HTTP exports are metadata-only. A restorable backup belongs on
+            # the server filesystem, not behind a transferable browser session.
+            if any(value.lower() not in ("0", "false", "no")
+                   for value in parse_qs(parsed.query, keep_blank_values=True).get("secrets", [])):
+                return self._error(403, "credential export is available only through the local backup command",
+                                   "permission_error")
             uids = []
             for raw in query.get("uid") or []:
                 uids.extend(part.strip() for part in str(raw).split(",")
@@ -12331,8 +12477,7 @@ class Handler(BaseHTTPRequestHandler):
                                        "invalid_request_error")
             doc = qoder_accounts.build_export_document(
                 POOL.accounts if POOL else [],
-                realm=realm, include_secrets=include_secrets,
-                uids=uids or None)
+                realm=realm, include_secrets=False, uids=uids or None)
             if (query.get("download") or ["0"])[0] in ("1", "true", "yes"):
                 stamp = time.strftime("%Y%m%d-%H%M%S")
                 if len(uids) == 1:
@@ -12341,7 +12486,7 @@ class Handler(BaseHTTPRequestHandler):
                     label = realm + "-" if realm else ""
                 name = "qoder-accounts-%s%s.json" % (label, stamp)
                 return self._download(name, doc)
-            return self._json(200, doc)
+            return self._json(200, doc, extra_headers={"Cache-Control": "no-store"})
         if path == "/accounts/login/poll":
             if not self._authorized():
                 return
@@ -12475,17 +12620,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
             if qoder_settings.panel_password_is_default(ACCOUNTS_DIR):
-                # 默认密码 = 局域网内任何人都能登录；明文 Key 不能这样交出去。
-                return self._error(
-                    403,
-                    "面板仍在使用默认密码，局域网内任何人都能登录后读到明文 API "
-                    "Key。请先在「设置 → 面板密码」修改密码，再查看明文 Key。",
-                    "permission_error")
+                return self._error(403, "panel password must be provisioned locally",
+                                   "permission_error")
             wanted = (query.get("id") or [""])[0]
             for entry in configured_keys():
                 if entry.get("id") == wanted:
                     return self._json(200, {"id": wanted,
-                                            "key": entry.get("key") or ""})
+                                            "key": entry.get("key") or ""},
+                                      extra_headers={"Cache-Control": "no-store"})
             return self._error(404, "no such key", "invalid_request_error")
         return self._unknown_path_error(path)
 
@@ -12699,12 +12841,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_settings_save(self):
         """Persist panel-managed settings from the web settings tab."""
+        try:
+            return self._save_settings_payload()
+        except OSError as exc:
+            # A failed read is not a fresh install: the file was left untouched.
+            return self._error(500, "settings could not be read or saved: %s" % exc)
+
+    def _save_settings_payload(self):
         payload = self._payload_or_error()
         if payload is None:
             return
+        if NETWORK_AUTH_REQUIRED and payload.get("auth_disabled"):
+            return self._error(403, "API key authentication is required on a network listener",
+                               "permission_error")
         if ("omit_default_system_prompt" in payload
                 and type(payload["omit_default_system_prompt"]) is not bool):
             return self._error(400, "omit_default_system_prompt must be a boolean",
+                               "invalid_request_error")
+        if ("identity_guard" in payload
+                and type(payload["identity_guard"]) is not bool):
+            return self._error(400, "identity_guard must be a boolean",
                                "invalid_request_error")
         reply = {}
         if "api_keys" in payload:
@@ -12832,6 +12988,12 @@ class Handler(BaseHTTPRequestHandler):
                     ACCOUNTS_DIR, payload["omit_default_system_prompt"])
             except OSError as exc:
                 return self._error(500, "save failed: %s" % exc)
+        if "identity_guard" in payload:
+            try:
+                qoder_settings.set_identity_guard(
+                    ACCOUNTS_DIR, payload["identity_guard"])
+            except OSError as exc:
+                return self._error(500, "save failed: %s" % exc)
         if payload.get("restart_scheduler"):
             if SCHEDULER:
                 SCHEDULER.stop()
@@ -12846,9 +13008,10 @@ class Handler(BaseHTTPRequestHandler):
         if payload is None:
             return
         if path == "/panel/login":
-            client_ip = self.client_address[0] \
-                if hasattr(self, "client_address") and self.client_address \
-                else "127.0.0.1"
+            if qoder_settings.panel_password_is_default(ACCOUNTS_DIR):
+                return self._error(403, "panel locked: provision a password on the server with --set-panel-password",
+                                   "permission_error")
+            client_ip = self.client_address[0]
             now = time.time()
             with _login_lock:
                 _prune_login_attempts(now)
@@ -12861,8 +13024,8 @@ class Handler(BaseHTTPRequestHandler):
                                        "too many login attempts, please wait %ds"
                                        % max(1, wait_sec),
                                        "rate_limit_error")
-            password = str(payload.get("password") or "")
-            if not qoder_settings.verify_panel_password(ACCOUNTS_DIR, password):
+            binding = qoder_settings.verified_panel_password_binding(ACCOUNTS_DIR, payload.get("password"))
+            if not binding:
                 with _login_lock:
                     _login_attempts.setdefault(client_ip, []).append(now)
                 time.sleep(0.5)   # 撞库缓解
@@ -12870,13 +13033,9 @@ class Handler(BaseHTTPRequestHandler):
                                    "invalid_request_error")
             with _login_lock:
                 _login_attempts.pop(client_ip, None)
-            token = PANEL.create()
-            return self._json(200, {
-                "ok": True,
-                "token": token,
-                "using_default_password":
-                    qoder_settings.panel_password_is_default(ACCOUNTS_DIR),
-            })
+            return self._json(200, {"ok": True, "token": PANEL.create(binding),
+                                    "using_default_password": False},
+                              extra_headers={"Cache-Control": "no-store"})
         if path == "/panel/logout":
             # issue #131-5：先认证再吊销。revoke_all() 会换签名密钥，等于把
             # **所有**已登录浏览器踢下线；此前它在 _panel_ok() 之前执行，任
@@ -12895,23 +13054,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(401, "panel password required",
                                "invalid_request_error")
         if path == "/panel/password":
-            current = str(payload.get("current") or "")
-            new = str(payload.get("new") or "")
-            if not qoder_settings.verify_panel_password(ACCOUNTS_DIR, current):
+            current = qoder_settings.verified_panel_password_binding(ACCOUNTS_DIR, payload.get("current"))
+            if not current or not PANEL.valid(self._panel_token(), current):
                 # issue #41：原密码错是**业务校验失败**，不是会话失效。
                 # 401 会让前端弹回登录遮罩（用户看到「登录 UI」而不是原因）；
                 # 403 保持「已登录但不允许」的语义，前端直接显示 msg。
                 return self._error(403, "当前密码不正确",
                                    "invalid_request_error")
-            if len(new) < 4:
-                return self._error(400, "new password must be at least 4 characters",
-                                   "invalid_request_error")
-            qoder_settings.set_panel_password(ACCOUNTS_DIR, new)
-            if new != qoder_settings.DEFAULT_PANEL_PASSWORD:
-                # 换密码使其它浏览器会话全部失效
-                PANEL.revoke_all()
-            token = PANEL.create()
-            return self._json(200, {"ok": True, "token": token})
+            try:
+                binding = qoder_settings.set_panel_password(
+                    ACCOUNTS_DIR, payload.get("new"), expected_binding=current)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            except OSError:
+                return self._error(500, "could not save panel password")
+            # The old credential revision no longer verifies across processes.
+            return self._json(200, {"ok": True, "token": PANEL.create(binding)},
+                              extra_headers={"Cache-Control": "no-store"})
         return self._unknown_path_error(path)
 
     # issue #121：/diag/model-billing 已移除——上游对网关身份一律回报 "auto"，    # 该字段不携带计费信息，据此提示用户只会误导（用户实测国际版同样如此）。
@@ -13400,6 +13559,8 @@ class Handler(BaseHTTPRequestHandler):
             clear_logs()
             return self._json(200, {"ok": True})
         if path == "/realm":
+            if not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error")
             new_realm = payload.get("realm")
             if new_realm in ("intl", "cn"):
                 save_persisted_realm(new_realm)
@@ -13442,18 +13603,23 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                 res = qoder_tasks.run_checkin(account, gap=CHECKIN_MIN_GAP,
                                               only_daily=True)
+                amount = res.get("earned_credit") or 0
+                outcome = ("failed" if not res.get("ok") else res.get("state")
+                           or ("claimed" if amount > 0 else "no_credit"))
+                detail = (res.get("message") or res.get("error") or res.get("msg")
+                          or res.get("reason") or (res.get("logs") or [""])[0])
                 qoder_activity.record(
                     USAGE_DIR, "checkin", bool(res.get("ok")),
                     uid=account.uid, nickname=account.nickname,
                     realm=getattr(account, "realm", "") or "",
-                    detail=(res.get("msg") or res.get("reason") or ""),
-                    amount=res.get("earned_credit") or 0)
+                    detail=detail, amount=amount, outcome=outcome)
                 return {
                     "uid": account.uid,
                     "nickname": account.nickname,
                     "ok": bool(res.get("ok")),
-                    "earned_credit": res.get("earned_credit") or 0,
-                    "msg": (res.get("logs") or [""])[-1],
+                    "earned_credit": amount,
+                    "state": outcome,
+                    "msg": detail,
                     "logs": res.get("logs") or [],
                     "credits": res.get("credits"),
                     # issue #20：透传活动平台的精确结论（前端一直在读）。
@@ -13480,7 +13646,7 @@ class Handler(BaseHTTPRequestHandler):
                             acc = targets[idx]
                             results[idx] = {
                                 "uid": acc.uid, "nickname": acc.nickname,
-                                "ok": False, "earned_credit": 0,
+                                "ok": False, "earned_credit": 0, "state": "failed",
                                 "msg": "签到异常: %s" % str(exc)[:120],
                                 "logs": [], "credits": None,
                                 "message": None, "claimed": [],
@@ -13489,6 +13655,7 @@ class Handler(BaseHTTPRequestHandler):
             results = [r for r in results if r]
             qoder_tasks.invalidate_panel_cache()   # 写操作后失效面板短缓存
             return self._json(200, {"results": results,
+                                    "credit_added": sum(r["earned_credit"] for r in results),
                                     "accounts": account_views()})
         if path == "/accounts/login/start":
             platform = payload.get("platform") or "CLI"
@@ -13642,6 +13809,8 @@ class Handler(BaseHTTPRequestHandler):
                                         % (exc.status, _detail[:200]),
                                         "detail": _detail,
                                         "hint": _hint,
+                                        "queued": bool("10605" in _detail
+                                                       or "isQueued" in _detail),
                                         "elapsed_ms": wall_ms})
             except urllib.error.HTTPError as exc:
                 wall_ms = int((time.time() - t0) * 1000)
@@ -13761,12 +13930,33 @@ class Handler(BaseHTTPRequestHandler):
         if not ok:
             return self._error(400, problem, "invalid_request_error")
         req_realm = self._request_realm()
+        web_request = None
+        if qoder_anthropic_web.applies(payload):
+            try:
+                raw_choice = payload.get("tool_choice")
+                if isinstance(raw_choice, dict) and raw_choice.get("type") == "tool":
+                    name = raw_choice.get("name")
+                    if not isinstance(name, str) or not name.strip():
+                        raise ValueError("tool_choice tool requires a non-empty name")
+                scope = json.dumps([self._key_id_for_usage(), req_realm or ""])
+                web_request = qoder_anthropic_web.WebRequest(payload, scope, ACCOUNTS_DIR)
+                if (web_request.limits
+                        and qoder_anthropic._tool_choice_to_chat(payload.get("tool_choice")) != "none"
+                        and not web_tools_enabled()):
+                    raise ValueError("hosted web tools are disabled")
+                payload = web_request.payload
+            except (ValueError, TypeError) as exc:
+                return self._json(400, qoder_anthropic_web.error_body(400, str(exc)))
         model_hint = payload.get("model") or "auto"
         # 与 open_upstream 同一解析器（含动态显示名兜底）：官方改显示名窗口期
         # Anthropic 首条请求才不会原样透传（meta 取不到 -> 思考档位被静默丢弃）。
         model_key = resolve_model_key(model_hint, realm=req_realm)
         # 传 supported 档位表，否则 effort_from_anthropic 会静默丢弃思考档位。
         meta = catalog_meta_for(model_key, req_realm)
+        # issue #146 的「请求驱动」：客户端显式要思考才输出（空签名）thinking；同一请
+        # 求的流式/非流式必须用同一个决策，避免两条出口行为分叉。
+        thinking_mode = anthropic_thinking_mode(
+            getattr(self, "key_entry", None), payload)
         chat_req = qoder_anthropic.messages_to_chat(
             payload, catalog_meta=meta, supported=supported_efforts(meta))
         self._apply_context_header(chat_req)  # issue #106
@@ -13788,6 +13978,9 @@ class Handler(BaseHTTPRequestHandler):
         chat_req["_qd_structured"] = structured_tool_history_enabled(
             model=model, model_key=model_key, realm=_realm_for_shape,
             messages=chat_req.get("messages"))
+        if web_request and web_request.limits:
+            return self._handle_web_tools(path, payload, set(web_request.limits),
+                                          anthropic=(web_request, chat_req, thinking_mode))
         holder = {"usage": None,
                   "allowed_names": _tool_names_from_payload(chat_req)}
         log("anthropic: model=%s stream=%s msgs=%d effort=%r structured=%s"
@@ -13816,39 +14009,20 @@ class Handler(BaseHTTPRequestHandler):
                          key_id=self._key_id_for_usage())
             return self._rate_limited(exc)
         except UpstreamQueued as exc:
-            # issue #99：这个入口以前没接 #87 的排队分支，10605 排队会零等待
-            # 直接 503 且丢掉 Retry-After。此刻**还没写过任何字节**
-            # （_sse_begin 尚未调用），所以流内等待不存在「重复 message_start」
-            # 的顾虑——docstring 里那条能力差异只适用于 aggregate_stream 之后。
+            # issue #181: a queue signal that arrives before any output is answered
+            # with 503 + Retry-After right away. The previous visible mode committed a
+            # 200 first and then waited out the budget (measured ~190 s); the timeout
+            # reason could only be written into the stream, and AI SDK clients such as
+            # ZCode do not render in-stream errors, so users saw "model returned no
+            # text". Queue signals after the stream is established still follow the mode.
             _msg, _et = friendly_upstream_error(503, exc.detail)
-            if not want_stream or queue_mode() != "visible":
-                return self._error(503, _msg, _et, retry_after=exc.retry_after)
-            self._sse_begin()
-            _q0 = time.time()
+            record_error(model, 503, exc.detail,
+                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         stream=want_stream,
+                         account=account.uid if account else None,
+                         key_id=self._key_id_for_usage())
+            return self._error(503, _msg, _et, retry_after=exc.retry_after)
 
-            def _emit_q(kind, info):
-                info = dict(info or {})
-                info["model"] = model
-                if kind == "queue":
-                    self._queue_notice("anthropic", info)
-                else:
-                    self._queue_error_frame(
-                        "anthropic", info.get("message") or _msg,
-                        info.get("waited_seconds") or int(time.time() - _q0),
-                        info.get("budget_seconds") or QUEUE_WAIT_BUDGET_SECS)
-
-            _got = visible_queue_acquire(
-                exc,
-                lambda: open_upstream(chat_req, session_key=session_key,
-                                      target_realm=req_realm,
-                                      usage_ctx=usage_ctx),
-                _emit_q, started=_q0)
-            if _got is None:
-                self._sse_end()
-                return
-            upstream, account, _ = _got
-            self.realm_used = usage_ctx.get("realm") or req_realm
-            self.realm_reason = usage_ctx.get("realm_reason") or ""
         except UpstreamStatus as exc:
             # issue #59：PayloadTooLarge(413) 等本地拦下的错误——明确状态码，
             # 不进账号冷却/重试链路（上游根本没收到这个请求）。
@@ -13897,14 +14071,25 @@ class Handler(BaseHTTPRequestHandler):
                     #       iter_inner_sse(...), allowed_names=...))
                     # allowed_names 必须来自**转换后的 chat_req**；用 Anthropic
                     # 原始 payload 会取不到工具名 -> 回读守卫失效 -> #9/#11 泄漏回归。
-                    inner = sse_with_heartbeat(
+                    inner = iter(sse_with_heartbeat(
                         recover_leaked_tool_calls(
                             iter_inner_sse(upstream, holder=holder),
                             allowed_names=_tool_names_from_payload(chat_req)),
-                        self._sse_write)
+                        self._sse_write))
+                    first_line = _peek_or_none(inner)
+                    if first_line is None:
+                        # issue #178：上游一条数据行都没有。必须在事件生成器启动前判断：
+                        # 它会把空流收成 message_stop（成功终态），客户端就当成空回合。
+                        record_error(model, 502, "empty upstream stream",
+                                     elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
+                                     account=account.uid if account else None,
+                                     key_id=self._key_id_for_usage())
+                        self._sse_write(qoder_anthropic.anthropic_error_frame(EMPTY_UPSTREAM_STREAM_MESSAGE))
+                        self._sse_end()
+                        return
                     for frame in qoder_anthropic.stream_anthropic_events(
-                            inner, model, holder,
-                            thinking_mode_override=anthropic_thinking_mode(getattr(self, "key_entry", None))):
+                            _prepend(first_line, inner), model, holder,
+                            thinking_mode_override=thinking_mode):
                         if first_ms is None:
                             first_ms = int((time.time() - t_start) * 1000)
                         self._sse_write(frame)
@@ -13958,6 +14143,17 @@ class Handler(BaseHTTPRequestHandler):
                                                      exc.detail)
                 return self._error(
                     exc.status if str(exc.status).isdigit() else 502, msg, etype)
+            except RateLimited as exc:
+                # issue #71 / #178：排队或限速耗尽 -> 429 + Retry-After + 可读原因。
+                # RateLimited 不是 UpstreamStatus 的子类，落到通用分支会变成 502 原始文本。
+                record_error(model, 429, exc.detail,
+                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             stream=want_stream,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                msg, etype = friendly_upstream_error(429, exc.detail)
+                return self._error(429, msg, etype,
+                                   retry_after=getattr(exc, "wait", None))
             except Exception as exc:
                 record_error(model, 502, str(exc),
                              elapsed_ms=int((time.time() - t_start) * 1000),
@@ -13965,10 +14161,16 @@ class Handler(BaseHTTPRequestHandler):
                              account=account.uid if account else None,
                              key_id=self._key_id_for_usage())
                 return self._error(502, "upstream stream error: %s" % exc)
+            if _is_empty_upstream(holder):
+                # issue #178：上游一条 chunk 都没有，不能按“成功但没有内容”返回
+                record_error(model, 502, "empty upstream stream",
+                             elapsed_ms=int((time.time() - t_start) * 1000), stream=False,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             result = qoder_anthropic.chat_to_messages(
-                chat_obj, model=model,
-                thinking_mode_override=anthropic_thinking_mode(getattr(self, "key_entry", None)))
+                chat_obj, model=model, thinking_mode_override=thinking_mode)
             record_usage(model, chat_obj.get("usage"), stream=False,
                          elapsed_ms=wall, fp=fp, account=account.uid,
                          effort=usage_ctx.get("effort"),
@@ -13978,9 +14180,10 @@ class Handler(BaseHTTPRequestHandler):
                          session_trace=usage_ctx)
             return self._json(200, result)
 
-    def _handle_web_tools(self, path, payload, names):
+    def _handle_web_tools(self, path, payload, names, anthropic=None):
         """Execute declared hosted web tools without client-side orchestration."""
         is_responses = path.endswith("/responses")
+        web_request, anthropic_chat, thinking_mode = anthropic or (None, None, None)
         want_stream = bool(payload.get("stream"))
         names = set(names)
         # Responses web_search includes opening sources, not just a query.
@@ -13991,15 +14194,19 @@ class Handler(BaseHTTPRequestHandler):
                 declared_tools, _ = _flatten_ns_tools(_responses_tool_declarations(payload))
             else:
                 declared_tools = list(payload.get("tools") or [])
-            evidence = qoder_web_response.WebEvidence(declared_tools)
-            web_config = qoder_webtools.backend_config(ACCOUNTS_DIR, ready=True)
-            call_limit = payload.get("max_tool_calls", 8)
+            evidence = web_request.evidence if web_request else qoder_web_response.WebEvidence(declared_tools)
+            call_limit = sum(web_request.limits.values()) if web_request else payload.get("max_tool_calls", 8)
             if type(call_limit) is not int or call_limit < 0:
                 raise ValueError("max_tool_calls must be a non-negative integer")
             call_limit = min(call_limit, 32)
             if is_responses and (payload.get("previous_response_id") or payload.get("background")):
                 raise ValueError("stateful/background web responses are not supported; send full input history")
-            chat_req = (responses_to_chat(payload, hosted_web=True) if is_responses else dict(payload))
+            if web_request:
+                chat_req = anthropic_chat
+            elif is_responses:
+                chat_req = responses_to_chat(payload, hosted_web=True)
+            else:
+                chat_req = payload
             chat_req = dict(chat_req)
             original_tools = chat_req.get("tools") or []
             ordinary_names = {_tool_declared_name(t) for t in original_tools
@@ -14010,6 +14217,19 @@ class Handler(BaseHTTPRequestHandler):
             chat_req["tools"] = rewrite_web_tools(original_tools, names)
             choice = chat_req.get("tool_choice")
             choice_kind = choice.get("type") if isinstance(choice, dict) else None
+            web_disabled_by_choice = (str(choice_kind or choice or "").strip().lower() == "none")
+            anthropic_forced = (choice["function"]["name"]
+                                if web_request and choice_kind == "function" else None)
+            ready_names = names
+            if web_request:
+                ready_names = {name for name, uses in web_request.limits.items() if uses > 0}
+                # A named client tool stops the request. A named web tool can
+                # still be followed by other hosted tools on later rounds.
+                if anthropic_forced and anthropic_forced not in names and not web_request.resume:
+                    ready_names.clear()
+            web_config = (None if web_request and web_disabled_by_choice else
+                          qoder_webtools.backend_config(ACCOUNTS_DIR,
+                              ready=not (web_request and web_request.resume), names=ready_names))
             forced_web = (qoder_webtools.WEB_SEARCH_NAME if choice_kind in qoder_webtools.SEARCH_DECL_TYPES
                           else qoder_webtools.WEB_FETCH_NAME if choice_kind in qoder_webtools.FETCH_DECL_TYPES
                           else None)
@@ -14018,30 +14238,51 @@ class Handler(BaseHTTPRequestHandler):
             normalize_tool_choice(chat_req)
             translate_max_completion_tokens(chat_req)
         except (ValueError, TypeError) as exc:
+            if web_request:
+                return self._json(400, qoder_anthropic_web.error_body(400, str(exc)))
             return self._error(400, "invalid web request: %s" % exc, "invalid_request_error")
         chat_req["stream"] = False
         if ordinary_names and "parallel_tool_calls" not in payload:
             chat_req["parallel_tool_calls"] = False
-        self._apply_context_header(chat_req)
+        disable_parallel = (web_request and isinstance(payload.get("tool_choice"), dict)
+                            and payload["tool_choice"].get("disable_parallel_tool_use") is True)
+        if disable_parallel:
+            chat_req["parallel_tool_calls"] = False
+        requested_tool = chat_req.get("tool_choice")
+        forced_web = requested_tool if isinstance(requested_tool, str) and requested_tool in names else None
+        forced_tool = anthropic_forced if web_request else forced_web
+        required_tool = web_request and not forced_tool and requested_tool == "required"
+        tokens_left = int(chat_req["max_tokens"]) if web_request else None
+        if not web_request:
+            self._apply_context_header(chat_req)
         model = str(chat_req.get("model") or "")
         # issue #131-2: authorise before inference, independent of protocol/tools.
         _blocked = self._model_precheck(model, self._request_realm())
         if _blocked:
+            if web_request:
+                return self._json(400, qoder_anthropic_web.error_body(400, _blocked))
             return self._error(400, _blocked, "invalid_request_error")
         web_output = (qoder_web_response.ResponsesWebOutput(
             dict(payload, tools=declared_tools, parallel_tool_calls=chat_req["parallel_tool_calls"]),
             model, evidence, self._sse_begin if want_stream else None,
             self._sse_write if want_stream else None) if is_responses else None)
-        if web_output:
+        if is_responses:
             web_output.start()
+        elif web_request:
+            web_output = qoder_anthropic_web.WebOutput(
+                web_request, model, thinking_mode,
+                self._sse_begin if want_stream else None, self._sse_write if want_stream else None)
 
         def fail(status, message, kind="upstream_error"):
             if web_output and web_output.started:
-                web_output.fail(message)
+                web_output.fail(message, status)
                 return None
+            if web_request:
+                status = _client_error_status(status, kind)
+                return self._json(status, qoder_anthropic_web.error_body(status, message))
             return self._error(status, message, kind)
 
-        session_key = extract_session_key(self.headers, payload)
+        session_key = extract_session_key(self.headers, chat_req if web_request else payload)
         messages = list(chat_req.get("messages") or [])
         realm = self._request_realm()
         usage_ctx = {"tenant_scope": self._key_id_for_usage(), "_key_entry": getattr(self, "key_entry", None)}
@@ -14052,32 +14293,165 @@ class Handler(BaseHTTPRequestHandler):
         _details = {"prompt_tokens_details": {}, "completion_tokens_details": {}}
         all_names = names | ordinary_names
         round_limit = max(1, WEB_TOOLS_MAX_ROUNDS)
+        resume = web_request.resume if web_request else None
+        content_emitted = False
+        if web_request and forced_tool and forced_tool not in all_names:
+            return fail(400, "tool_choice names an undeclared tool", "invalid_request_error")
+
+        def web_error(name, arguments):
+            if calls_used >= call_limit:
+                return "max_uses_exceeded"
+            params = qoder_web_response.parse_arguments(arguments)
+            if name == qoder_webtools.WEB_SEARCH_NAME:
+                query = params.get("query")
+                if not isinstance(query, str) or not query.strip():
+                    return "invalid_tool_input"
+            else:
+                url = params.get("url")
+                if not isinstance(url, str) or not url.strip():
+                    return "invalid_tool_input"
+            return web_request.unavailable(name, params) if web_request else None
+
+        def count_web(name):
+            nonlocal calls_used
+            calls_used += 1
+            if web_request:
+                web_request.usage[name] = web_request.usage.get(name, 0) + 1
+
+        def execute_web(name, arguments, account, error):
+            if error:
+                message = "web tool budget exhausted" if not web_request and error == "max_uses_exceeded" else error
+                return (json.dumps({"error": message}),
+                        {"ok": False, "error_code": error})
+            count_web(name)
+            observed = []
+            try:
+                result = qoder_webtools.run_tool(name, arguments, account=account,
+                    context=evidence, on_result=observed.append, config=web_config)
+            except Exception:
+                # Response writes happen in the caller. A socket failure here
+                # belongs to the tool backend, not the client's HTTP connection.
+                result = json.dumps({"error": "web tool execution failed"})
+            return result, observed[-1] if observed else {"ok": False}
+
+        if resume:
+            account = resume.account
+            rounds = resume.rounds
+            if rounds > round_limit:
+                return fail(400, "pending web tools exceed the current round limit")
+            relevant_names = {block["name"] for block in resume.blocks}
+            if rounds < round_limit and sum(resume.usage.values()) < call_limit:
+                relevant_names.update(name for name, limit in web_request.limits.items()
+                                      if resume.usage.get(name, 0) < limit)
+            operational = qoder_webtools.operational_config
+            if web_disabled_by_choice or operational(web_config, relevant_names) != operational(resume.config, relevant_names):
+                return fail(400, "pending web tools require unchanged web settings")
+            tokens_left = min(tokens_left, resume.tokens_left)
+            web_request.used_before = resume.usage
+            calls_used = sum(resume.usage.values())
+            pending = {"role": "assistant", "content": "", "tool_calls": []}
+            tool_results = []
+            output_blocks = []
+            # Cache completed calls of this batch so concurrent continuations do not
+            # re-run search before receiving their own synthesis response.
+            with resume.lock:
+                if POOL is not None:
+                    if POOL.get(account.uid) is not account or not account.enabled:
+                        return fail(403, "pending web tool account is no longer available")
+                    try:
+                        route = qoder_routing.resolve(ACCOUNTS_DIR, list(POOL.accounts), model,
+                            key=usage_ctx["_key_entry"] or {}, explicit_realm=realm)
+                        allowed = route["allowed_uids"]
+                        live_realm = _inference_realm(model, route["realm"], allowed)
+                    except (ValueError, UpstreamStatus):
+                        return fail(403, "pending web tool account is outside routing scope")
+                    if live_realm != account.realm or (allowed is not None and account.uid not in allowed):
+                        return fail(403, "pending web tool account is outside routing scope")
+                    if not account.ready(model=model):
+                        return fail(403, "pending web tool account is no longer available")
+                realm = account.realm
+                self.realm_used = realm
+                tool_account = copy.copy(account)
+                if resume.account_identity(tool_account) != resume.identity:
+                    return fail(409, "pending web tool account credentials changed")
+                for index, block in enumerate(resume.blocks):
+                    name, arguments = block["name"], block["input"]
+                    if index < len(resume.results):
+                        result, observed, admitted = resume.results[index]
+                        if admitted:
+                            count_web(name)
+                        observed = evidence.observe(name, observed)
+                        if name == qoder_webtools.WEB_SEARCH_NAME and observed.get("ok"):
+                            result = qoder_webtools.format_search_result(observed)
+                    else:
+                        error = web_error(name, arguments)
+                        result, observed = execute_web(name, arguments, tool_account, error)
+                        resume.results.append((result, observed, error is None))
+                    pending["tool_calls"].append({"id": block["id"], "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}})
+                    tool_results.append({"role": "tool", "tool_call_id": block["id"], "content": result})
+                    output_blocks.append((block, observed))
+            for block, observed in output_blocks:
+                web_output.tool_result(block, observed)
+            insert_at = len(messages) - 1 if messages and messages[-1].get("role") == "user" else len(messages)
+            messages[insert_at:insert_at] = [pending] + tool_results
         # Reserve a synthesis turn after the last allowed tool round. Previously
         # the last tool results were discarded and its pending calls leaked out.
         for turn in range(round_limit + 1):
             req = dict(chat_req, messages=messages)
-            no_web = (turn >= round_limit or calls_used >= call_limit
-                      or chat_req.get("tool_choice") == "none")
-            if no_web:
-                req["tools"] = [t for t in req["tools"]
+            first = turn == 0 and resume is None
+            no_web = rounds >= round_limit or calls_used >= call_limit or web_disabled_by_choice
+            if web_request:
+                req["max_tokens"] = tokens_left
+            if web_request and web_disabled_by_choice:
+                req.update(tools=[], tool_choice="none")
+            elif no_web:
+                req["tools"] = [t for t in (req.get("tools") or [])
                                 if _tool_declared_name(t) not in names]
-                req["tool_choice"] = ("none" if chat_req.get("tool_choice") == "none"
+                req["tool_choice"] = ("none" if web_disabled_by_choice
                                       or not req["tools"] else "auto")
-            elif turn:
+            elif not first:
                 # A required/forced search applies to the first turn, not forever.
                 req["tool_choice"] = "auto"
+            if web_request and not web_disabled_by_choice:
+                used = web_request.used_before
+                current = web_request.usage
+                req["tools"] = [t for t in (req.get("tools") or [])
+                                if _tool_declared_name(t) not in names or
+                                used.get(_tool_declared_name(t), 0) + current.get(_tool_declared_name(t), 0)
+                                < web_request.limits[_tool_declared_name(t)]]
+            round_names = ({_tool_declared_name(t) for t in (req.get("tools") or [])}
+                           if web_request else all_names)
+            if first and forced_tool and (web_request or not no_web):
+                # Qoder accepts schemas but has no wire-level tool_choice. Hide
+                # other choices on the first round and verify the returned call.
+                req["tools"] = [t for t in req["tools"] if _tool_declared_name(t) == forced_tool]
+                if not req["tools"]:
+                    return fail(400, "the requested tool is unavailable", "invalid_request_error")
+                req["tool_choice"] = forced_tool
+            elif first and required_tool:
+                if not req["tools"]:
+                    return fail(400, "tool_choice any requires an available tool", "invalid_request_error")
+                req["tool_choice"] = "required"
             try:
                 resp, account, _ = open_upstream(
                     req, target_realm=realm, usage_ctx=usage_ctx,
-                    session_key=session_key)
+                    session_key=session_key, **({"only_account": resume.account} if resume else {}))
             except RateLimited as exc:
                 if web_output and web_output.started:
                     return fail(429, "upstream rate limit reached")
+                if web_request:
+                    return self._json(429, qoder_anthropic_web.error_body(429, "upstream rate limit reached"),
+                                      extra_headers={"Retry-After": max(1, int(exc.wait or 60))})
                 return self._rate_limited(exc)
             except urllib.error.HTTPError as exc:
                 detail = getattr(exc, "qoder_detail", "") or ""
                 msg, etype = friendly_upstream_error(exc.code, detail)
                 return fail(exc.code, msg, etype)
+            except UpstreamStatus as exc:
+                status = _to_int_status(exc.status)
+                msg, etype = friendly_upstream_error(status, exc.detail)
+                return fail(status, msg, etype)
             except Exception:
                 return fail(502, "upstream request failed")
             self.realm_used = usage_ctx.get("realm") or realm or ""
@@ -14086,7 +14460,13 @@ class Handler(BaseHTTPRequestHandler):
                 with resp:
                     obj = aggregate_stream(resp, model, holder={
                         "usage": None, "_hosted_web_fail_on_inner_error": True},
-                        allowed_names=all_names, require_terminal=True)
+                        allowed_names=round_names, require_terminal=True)
+            except UpstreamStatus as exc:
+                code = _to_int_status(exc.status)
+                if _is_upstream_model_rejection(code, exc.detail):
+                    msg, kind = friendly_upstream_error(code, exc.detail)
+                    return fail(code, msg, kind)
+                return fail(502, "upstream stream failed")
             except Exception:
                 # This block only consumes the upstream body. Socket errors
                 # here are source failures. Client write errors propagate.
@@ -14119,13 +14499,42 @@ class Handler(BaseHTTPRequestHandler):
                             details[name] = details.get(name, 0) + value
             choice = (obj.get("choices") or [{}])[0]
             msg = choice.get("message") or {}
+            if web_request:
+                reported_output = _u.get("completion_tokens")
+                if "completion_tokens" in _u and (type(reported_output) is not int
+                                                     or not 0 <= reported_output <= tokens_left):
+                    return fail(502, "upstream output usage is outside the remaining token budget")
+                tokens_left -= qoder_anthropic_web.completion_tokens(_u, msg)
             if choice.get("finish_reason") == "content_filter":
                 msg.pop("tool_calls", None)
                 break
             all_calls = msg.get("tool_calls") or []
+            if web_request and web_disabled_by_choice and all_calls:
+                return fail(502, "upstream returned a tool call when tool_choice is none")
+            if disable_parallel and len(all_calls) > 1:
+                return fail(502, "upstream returned parallel tool calls with parallel tool use disabled")
+            declared_calls = [call for call in all_calls
+                              if (call.get("function") or {}).get("name") in round_names]
+            if len(declared_calls) != len(all_calls):
+                if choice.get("finish_reason") != "length":
+                    return fail(502, "upstream returned an undeclared tool call")
+                all_calls = declared_calls
+                msg["tool_calls"] = all_calls
+            if first and forced_tool and (web_request or not no_web):
+                matching = [c for c in all_calls if c["function"]["name"] == forced_tool]
+                if choice.get("finish_reason") == "length":
+                    if web_request and len(matching) != len(all_calls):
+                        all_calls = msg["tool_calls"] = matching
+                elif not matching or len(matching) != len(all_calls):
+                    kind = "tool" if web_request else "hosted web tool"
+                    return fail(502, "upstream did not call the requested " + kind)
+            if first and required_tool and not all_calls and choice.get("finish_reason") != "length":
+                return fail(502, "upstream did not call a required tool")
             calls = [c for c in all_calls if (c.get("function") or {}).get("name") in names]
             if not calls:
                 break
+            if web_request and tokens_left <= 0:
+                choice["finish_reason"] = "length"
             if choice.get("finish_reason") == "length":
                 client_calls = [c for c in all_calls if (c.get("function") or {}).get("name") not in names]
                 if client_calls:
@@ -14135,41 +14544,47 @@ class Handler(BaseHTTPRequestHandler):
                 break
             if no_web:
                 return fail(502, "upstream requested a disabled web tool")
-            if len(calls) != len(all_calls):
-                return fail(502, "upstream mixed hosted and client tools; retry without parallel tool calls")
+            client_calls = [call for call in all_calls if call not in calls]
             rounds += 1
+            if client_calls and web_request:
+                client_ids = {call.get("id") for call in client_calls}
+                if None in client_ids or "" in client_ids or len(client_ids) != len(client_calls):
+                    return fail(502, "upstream client tool calls require unique IDs")
+                deferred = web_request.defer(calls, client_calls, account, web_config,
+                                             rounds=rounds, tokens_left=tokens_left)
+                web_output.tool_round(obj, names, deferred)
+                content_emitted = True
+                choice["finish_reason"] = "tool_calls"
+                break
+            if web_request:
+                web_output.tool_round(obj, names)
             log("web tools: round %d, %d call(s) -> gateway execution" % (rounds, len(calls)), tag="webtools")
-            assistant = {"role": "assistant", "content": msg.get("content") or "", "tool_calls": all_calls}
+            assistant = {"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls}
             if msg.get("reasoning_content"):
                 assistant["reasoning_content"] = msg["reasoning_content"]
             messages.append(assistant)
             for call in calls:
                 fn = call.get("function") or {}
-                index = web_output.tool_start(fn.get("name"), fn.get("arguments"),
-                    executing=calls_used < call_limit) if web_output else None
-                observed = []
-                try:
-                    if calls_used >= call_limit:
-                        result = json.dumps({"error": "web tool budget exhausted"})
-                    else:
-                        calls_used += 1
-                        result = qoder_webtools.run_tool(fn.get("name"), fn.get("arguments"),
-                            account=account, context=evidence, on_result=observed.append, config=web_config)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    raise
-                except (ValueError, TypeError) as exc:
-                    result = json.dumps({"error": str(exc)[:200]}, ensure_ascii=False)
-                except Exception:
-                    result = json.dumps({"error": "web tool execution failed"})
+                name, arguments = fn.get("name"), fn.get("arguments")
+                error_code = web_error(name, arguments)
+                index = web_output.tool_start(name, arguments, executing=error_code is None) if web_output else None
+                result, observed = execute_web(name, arguments, account, error_code)
                 if web_output:
-                    web_output.tool_done(index, observed[-1] if observed else {"ok": False})
+                    web_output.tool_done(index, observed)
                 messages.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": result})
+            if client_calls:
+                msg["tool_calls"] = client_calls
+                choice["finish_reason"] = "tool_calls"
+                break
         obj = copy.deepcopy(obj or {"choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]})
         if _acc:
             _usage = dict(obj.get("usage") or {})
             _usage.update(_acc)
             _usage.update({k: v for k, v in _details.items() if v})
             obj = dict(obj, usage=_usage)
+        if web_request:
+            message = web_output.finish(obj, content_emitted=content_emitted)
+            return None if want_stream else self._json(200, message)
         for choice in obj.get("choices") or []:
             message = choice.get("message") or {}
             if isinstance(message.get("content"), str):
@@ -14190,10 +14605,11 @@ class Handler(BaseHTTPRequestHandler):
             })
             web_output.stream_final(clean_responses_frame(frame) for frame in frames)
             return
+        obj["model"] = _chat_display_model(obj.get("model"), usage_ctx)
         if not want_stream:
             return self._json(200, obj)
         self._sse_begin()
-        for frame in _chat_chunks_iter(obj, model):
+        for frame in _chat_chunks_iter(obj, model, chat_display=True):
             self._sse_write(frame)
         self._sse_write(b"data: [DONE]\n\n")
 
@@ -14233,37 +14649,20 @@ class Handler(BaseHTTPRequestHandler):
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
         except UpstreamQueued as exc:
-            # issue #87：排队——visible 在流内等待并持续报告进度；
-            # fast / 非流式直接 503 + Retry-After + 中文原因。
+            # issue #181: a queue signal that arrives before any output is answered
+            # with 503 + Retry-After right away. The previous visible mode committed a
+            # 200 first and then waited out the budget (measured ~190 s); the timeout
+            # reason could only be written into the stream, and AI SDK clients such as
+            # ZCode do not render in-stream errors, so users saw "model returned no
+            # text". Queue signals after the stream is established still follow the mode.
             _msg, _et = friendly_upstream_error(503, exc.detail)
-            if not want_stream or queue_mode() != "visible":
-                return self._error(503, _msg, _et, retry_after=exc.retry_after)
-            self._sse_begin()
-            _q0 = time.time()
+            record_error(model, 503, exc.detail,
+                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         stream=want_stream,
+                         account=account.uid if account else None,
+                         key_id=self._key_id_for_usage())
+            return self._error(503, _msg, _et, retry_after=exc.retry_after)
 
-            def _emit_q(kind, info):
-                info = dict(info or {})
-                info["model"] = chat_req.get("model") or ""
-                if kind == "queue":
-                    self._queue_notice("responses", info)
-                else:
-                    self._queue_error_frame(
-                        "responses", info.get("message") or _msg,
-                        info.get("waited_seconds") or int(time.time() - _q0),
-                        info.get("budget_seconds") or QUEUE_WAIT_BUDGET_SECS)
-
-            _got = visible_queue_acquire(
-                exc,
-                lambda: open_upstream(chat_req, session_key=session_key,
-                                      target_realm=req_realm,
-                                      usage_ctx=usage_ctx),
-                _emit_q, started=_q0)
-            if _got is None:
-                self._sse_end()
-                return
-            upstream, account, _ = _got
-            self.realm_used = usage_ctx.get("realm") or req_realm
-            self.realm_reason = usage_ctx.get("realm_reason") or ""
         except RateLimited as exc:
             t = time.time() - t_start
             record_error(model, 429, exc.detail[:200],
@@ -14336,13 +14735,24 @@ class Handler(BaseHTTPRequestHandler):
                             # issue #87：Responses 与 chat 走**同一条**回读链
                             # （此前只有 chat/Anthropic 有，Codex 侧泄漏型工具
                             # 调用只能等流末才被解析出来）。
-                            inner = _count_src(
+                            inner = iter(_count_src(
                                 sse_with_heartbeat(
                                     recover_leaked_tool_calls(
                                         iter_inner_sse(cur, holder=holder),
                                         allowed_names=_tool_names_from_payload(chat_req)),
-                                    self._sse_write))
-                            for frame in stream_responses_events(inner, model, holder):
+                                    self._sse_write)))
+                            first_line = _peek_or_none(inner)
+                            if first_line is None:
+                                # issue #178：上游一条数据行都没有。必须在事件生成器启动前判断：
+                                # 它会把空流收成 response.completed（成功终态），客户端就当成空回合。
+                                record_error(model, 502, "empty upstream stream",
+                                             elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
+                                             account=account.uid if account else None,
+                                             key_id=self._key_id_for_usage())
+                                self._sse_write(_responses_failed_frame(holder, 502, EMPTY_UPSTREAM_STREAM_MESSAGE))
+                                self._sse_end()
+                                return
+                            for frame in stream_responses_events(_prepend(first_line, inner), model, holder):
                                 if first_ms is None:
                                     first_ms = int((time.time() - t_start) * 1000)
                                 self._sse_write(clean_responses_frame(frame))
@@ -14500,6 +14910,17 @@ class Handler(BaseHTTPRequestHandler):
                                                      exc.detail)
                 return self._error(exc.status if str(exc.status).isdigit() else 502,
                                    msg, etype)
+            except RateLimited as exc:
+                # issue #71 / #178：排队或限速耗尽 -> 429 + Retry-After + 可读原因。
+                # RateLimited 不是 UpstreamStatus 的子类，落到通用分支会变成 502 原始文本。
+                record_error(model, 429, exc.detail,
+                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             stream=want_stream,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                msg, etype = friendly_upstream_error(429, exc.detail)
+                return self._error(429, msg, etype,
+                                   retry_after=getattr(exc, "wait", None))
             except Exception as exc:
                 record_error(model, 502, str(exc),
                              elapsed_ms=int((time.time() - t_start) * 1000),
@@ -14507,6 +14928,13 @@ class Handler(BaseHTTPRequestHandler):
                              account=account.uid if account else None,
                              key_id=self._key_id_for_usage())
                 return self._error(502, "upstream stream error: %s" % exc)
+            if _is_empty_upstream(holder):
+                # issue #178：上游一条 chunk 都没有，不能按“成功但没有内容”返回
+                record_error(model, 502, "empty upstream stream",
+                             elapsed_ms=int((time.time() - t_start) * 1000), stream=False,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             result = chat_to_response(chat_obj, model, custom_names,
                                        ns_map=tool_ns,
@@ -14816,10 +15244,10 @@ class Handler(BaseHTTPRequestHandler):
         session_key = extract_session_key(self.headers, payload)
         fp = prompt_fingerprint(payload.get("messages"))
         t_start = time.time()
-        effort = requested_effort(payload)   # 与 usage 记账、请求体构造同源
+        effort, intent = reasoning_request(payload)
         self._apply_context_header(payload)  # issue #106：X-QD-Context 抬窗
-        log("chat: model=%s client_effort=%r stream=%s msgs=%d"
-            % (model, effort, want_stream,
+        log("chat: model=%r client_effort=%r reasoning_intent=%s stream=%s msgs=%d"
+            % (str(model)[:120], effort, intent, want_stream,
                len(payload.get("messages") or [])))
         # account 预置在 try 之外：下面所有 except 里的 record_error 都会引用它，
         # 而选号成功前它就是 None。必须在任何可能抛异常的语句之前。
@@ -14837,37 +15265,20 @@ class Handler(BaseHTTPRequestHandler):
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
         except UpstreamQueued as exc:
-            # issue #87：排队——visible 在流内等待并持续报告进度；
-            # fast / 非流式给 503 + Retry-After + 中文原因。
+            # issue #181: a queue signal that arrives before any output is answered
+            # with 503 + Retry-After right away. The previous visible mode committed a
+            # 200 first and then waited out the budget (measured ~190 s); the timeout
+            # reason could only be written into the stream, and AI SDK clients such as
+            # ZCode do not render in-stream errors, so users saw "model returned no
+            # text". Queue signals after the stream is established still follow the mode.
             _msg, _et = friendly_upstream_error(503, exc.detail)
-            if not want_stream or queue_mode() != "visible":
-                return self._error(503, _msg, _et, retry_after=exc.retry_after)
-            self._sse_begin()
-            _q0 = time.time()
+            record_error(model, 503, exc.detail,
+                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         stream=want_stream,
+                         account=account.uid if account else None,
+                         key_id=self._key_id_for_usage())
+            return self._error(503, _msg, _et, retry_after=exc.retry_after)
 
-            def _emit_q(kind, info):
-                info = dict(info or {})
-                info["model"] = model
-                if kind == "queue":
-                    self._queue_notice("chat", info)
-                else:
-                    self._queue_error_frame(
-                        "chat", info.get("message") or _msg,
-                        info.get("waited_seconds") or int(time.time() - _q0),
-                        info.get("budget_seconds") or QUEUE_WAIT_BUDGET_SECS)
-
-            _got = visible_queue_acquire(
-                exc,
-                lambda: open_upstream(payload, session_key=session_key,
-                                      target_realm=req_realm,
-                                      usage_ctx=usage_ctx),
-                _emit_q, started=_q0)
-            if _got is None:
-                self._sse_end()
-                return
-            upstream, account, _ = _got
-            self.realm_used = usage_ctx.get("realm") or req_realm
-            self.realm_reason = usage_ctx.get("realm_reason") or ""
         except RateLimited as exc:
             record_error(model, 429, exc.detail[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000),
@@ -14917,14 +15328,38 @@ class Handler(BaseHTTPRequestHandler):
         with upstream:
             holder = {"usage": None}
             if want_stream:
-                self._sse_begin()
+                # issue #178：响应头**推迟**到第一段真正要写给客户端的数据（或第一次
+                # 心跳）再发。
+                # 在此之前上游若已经失败（额度耗尽 / 模型拒绝 / 排队快速失败 / 空流），
+                # 还能用正常的 HTTP 错误状态码 + JSON 说明返回。一旦先发了 200 响应头，
+                # 失败就只能写成流里的错误块，而 ZCode 这类 AI SDK 客户端不会展示它，
+                # 只会报「模型没有返回任何内容」，真实原因对用户不可见。
+                committed = False
                 emitted = False
                 first_ms = None
+
+                def _commit():
+                    nonlocal committed
+                    if not committed:
+                        self._sse_begin()
+                        committed = True
+
+                def _heartbeat(data):
+                    # issue #181: inside the grace window send nothing and commit
+                    # nothing. Failures (queue / quota / model rejection) arrive within
+                    # seconds, and only an HTTP status is visible to every client. Past
+                    # the window the upstream is merely slow, so commit and keep alive.
+                    if not committed:
+                        if (time.time() - t_start) < PRESTREAM_GRACE_SECS:
+                            return
+                        _commit()
+                    self._sse_write(data)
                 # 流内信封重试（同上：200 建流后信封投 418 的形态），仅在
                 # 尚未向客户端写出任何上游字节时重开。
                 attempts = 0
                 cur = upstream
                 pump_exc = None
+                queue_fail, queue_wait = False, 0
                 # issue #83: cross-realm failover at most once per request
                 _switched71 = False
                 try:
@@ -14932,11 +15367,12 @@ class Handler(BaseHTTPRequestHandler):
                         try:
                             for line in sse_with_heartbeat(
                                     recover_leaked_tool_calls(
-                                        iter_inner_sse(cur, holder=holder),
+                                        iter_inner_sse(cur, holder=holder, chat_display=True),
                                         allowed_names=_tool_names_from_payload(payload), audit=usage_ctx),
-                                    self._sse_write):
+                                    _heartbeat):
                                 if first_ms is None:
                                     first_ms = int((time.time() - t_start) * 1000)
+                                _commit()
                                 emitted = True
                                 self._sse_write(line)
                             break
@@ -14949,6 +15385,13 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         except UpstreamStatus as exc:
                             _handle_envelope_account_cooldown(account, exc, model=model, session_key=session_key)
+                            _q_wait = _envelope_queue_wait(exc)
+                            if _q_wait > 0 and not emitted:
+                                # issue #181: no long wait while nothing has been sent.
+                                # Uncommitted -> 503 + Retry-After; already committed by
+                                # a keepalive -> write the error frame immediately.
+                                pump_exc, queue_fail, queue_wait = exc, True, _q_wait
+                                break
                             if should_retry_envelope(exc, emitted, attempts, usage_ctx=usage_ctx):
                                 attempts += 1
                                 log("chat in-stream envelope status %s on "
@@ -14957,7 +15400,15 @@ class Handler(BaseHTTPRequestHandler):
                                        min(attempts + 1, _queue_budget()),
                                        _queue_budget()),
                                     level="WARN", tag="chat")
-                                time.sleep(_envelope_retry_wait(exc, attempts))
+                                # Non-queue transient error: nothing has been sent yet,
+                                # so a silent backoff keeps the HTTP status channel open.
+                                if not self._wait_for_upstream_retry(
+                                        _envelope_retry_wait(exc, attempts)):
+                                    record_error(model, 499, "client disconnected while waiting in queue",
+                                                 elapsed_ms=int((time.time() - t_start) * 1000),
+                                                 stream=True, account=account.uid if account else None,
+                                                 key_id=self._key_id_for_usage())
+                                    return
                                 if _is_image_conversion_timeout(exc.detail):
                                     cur.close()  # Release team concurrency before reopening.
                                 try:
@@ -15015,6 +15466,14 @@ class Handler(BaseHTTPRequestHandler):
                             pass
                 if pump_exc is not None:
                     exc = pump_exc
+                    if queue_fail and not committed:
+                        # 与 HTTP 层排队一致：503 + Retry-After + 中文原因，客户端自己重试
+                        record_error(model, 503, exc.detail,
+                                     elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
+                                     account=account.uid if account else None,
+                                     key_id=self._key_id_for_usage())
+                        _msg, _et = friendly_upstream_error(503, exc.detail)
+                        return self._error(503, _msg, _et, retry_after=int(queue_wait))
                     # issue #100：同上——RateLimited 没有 .status
                     _cst = _exc_http_status(exc, 429)
                     wall = int((time.time() - t_start) * 1000)
@@ -15024,6 +15483,12 @@ class Handler(BaseHTTPRequestHandler):
                                  key_id=self._key_id_for_usage())
                     msg, etype = friendly_upstream_error(
                         _to_int_status(_cst), exc.detail)
+                    if not committed:
+                        # 客户端还没收到响应头：按普通 HTTP 错误返回（任何客户端都能
+                        # 识别），排队类错误带 Retry-After；不再是 200 流里的错误块。
+                        return self._error(_to_int_status(_cst), msg, etype,
+                                           retry_after=(getattr(exc, "wait", None)
+                                                        or getattr(exc, "retry_after", None)))
                     err = json.dumps({"error": {
                         "message": msg, "type": etype,
                         "code": _client_error_status(_cst, etype)}},   # issue #137
@@ -15036,6 +15501,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._sse_end()
                     return
                 if not emitted:
+                    if not committed:
+                        record_error(model, 502, "empty upstream stream",
+                                     elapsed_ms=int((time.time() - t_start) * 1000),
+                                     stream=True, account=account.uid if account else None,
+                                     key_id=self._key_id_for_usage())
+                        return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
                     err = json.dumps({"error": {
                         "message": "empty upstream stream",
                         "type": "server_error"}})
@@ -15058,6 +15529,18 @@ class Handler(BaseHTTPRequestHandler):
                 result, account = aggregate_with_envelope_retry(
                     upstream, payload, session_key, req_realm, model,
                     holder, account, usage_ctx=usage_ctx)
+            except RateLimited as exc:
+                # issue #71 / #178：排队或限速耗尽 -> 429 + Retry-After + 可读原因。
+                # RateLimited 不是 UpstreamStatus 的子类，此前落到通用分支变成
+                # 502 "upstream stream error"，客户端既拿不到 Retry-After 也看不懂原因。
+                record_error(model, 429, exc.detail,
+                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             stream=want_stream,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                msg, etype = friendly_upstream_error(429, exc.detail)
+                return self._error(429, msg, etype,
+                                   retry_after=getattr(exc, "wait", None))
             except UpstreamStatus as exc:
                 record_error(model, exc.status, exc.detail,
                              elapsed_ms=int((time.time() - t_start) * 1000),
@@ -15081,6 +15564,13 @@ class Handler(BaseHTTPRequestHandler):
                              account=account.uid if account else None,
                              key_id=self._key_id_for_usage())
                 return self._error(502, "upstream stream error: %s" % exc)
+            if _is_empty_upstream(holder):
+                # issue #178：上游一条 chunk 都没有，不能按“成功但没有内容”返回
+                record_error(model, 502, "empty upstream stream",
+                             elapsed_ms=int((time.time() - t_start) * 1000), stream=False,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             first_at = result.get("first_chunk_at")
             first_ms = int((first_at - t_start) * 1000) if first_at else None
@@ -15093,6 +15583,7 @@ class Handler(BaseHTTPRequestHandler):
                          key_id=self._key_id_for_usage(),
                          realm_reason=usage_ctx.get("realm_reason", ""),
                          session_trace=usage_ctx)
+            result["model"] = _chat_display_model(result.get("model"), usage_ctx)
             return self._json(200, result)
 
 
@@ -15141,10 +15632,40 @@ def _keepalive_send(entry):
     return usage
 
 
+def _write_local_account_backup(accounts_dir, destination):
+    """Save a restorable backup with exclusive creation and private POSIX mode."""
+    base = os.path.realpath(accounts_dir)
+    target = os.path.realpath(destination)
+    try:
+        inside = os.path.normcase(os.path.commonpath((base, target))) == os.path.normcase(base)
+    except ValueError:  # Different drive letters on Windows.
+        inside = False
+    if inside:
+        raise ValueError("backup destination must be outside the account directory")
+    if not os.path.isdir(base):
+        raise ValueError("account directory does not exist")
+    failures = []
+    accounts = qoder_accounts.AccountPool(base, log=failures.append).load()
+    if failures:
+        raise OSError("some account files could not be read; no backup written")
+    doc = qoder_accounts.build_export_document(accounts, include_secrets=True)
+    body = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(body)
+    except BaseException:
+        try:
+            os.unlink(destination)
+        except OSError:
+            pass
+        raise
+    return doc["count"]
+
+
 def main():
     global POOL, ACCOUNTS_DIR, API_KEY, SYSTEM_PROMPT, USAGE_DIR, USAGE_LOG, \
-        USAGE_SUMMARY, SCHEDULER, _ACTIVE_SERVER
-    API_KEY_GENERATED = False
+        USAGE_SUMMARY, SCHEDULER, _ACTIVE_SERVER, NETWORK_AUTH_REQUIRED
     ap = argparse.ArgumentParser(
         description="Qoder (qoder.com.cn / qoder.com) -> OpenAI-compatible proxy")
     ap.add_argument("--host", default=os.environ.get("HOST") or "127.0.0.1")
@@ -15171,12 +15692,55 @@ def main():
                     help="where the per-account credential files live "
                          "(default: ./accounts)")
     ap.add_argument("--panel-password", default=None,
-                    help="set the web panel password on startup (default: "
-                         "admin)")
+                    help="set an explicit panel password on startup (prefer the local prompt)")
+    offline = ap.add_mutually_exclusive_group()
+    offline.add_argument("--set-panel-password", action="store_true",
+                         help="set or reset the panel password interactively, without starting the server")
+    offline.add_argument("--backup-accounts", metavar="FILE",
+                         help="write a restorable account backup to a new file without starting the server")
+    offline.add_argument("--import-local-credential", metavar="FILE",
+                         help="import a local credentials file without starting the server")
+    ap.add_argument("--credential-format", choices=("cli", "app"), default=None,
+                    help="input format for --import-local-credential (default: cli)")
+    ap.add_argument("--credential-realm", choices=("cn", "intl"), default=None,
+                    help="required input realm for --import-local-credential")
     ap.add_argument("--pid-file", default=None,
                     help="write the server PID to this file (stop.bat uses it; "
                          "removed on exit)")
     args = ap.parse_args()
+    if args.accounts_dir:
+        ACCOUNTS_DIR = os.path.abspath(args.accounts_dir)
+    if args.import_local_credential is None and (args.credential_realm or args.credential_format):
+        ap.error("credential options require --import-local-credential")
+    if args.set_panel_password or args.backup_accounts is not None or args.import_local_credential is not None:
+        if args.panel_password is not None:
+            ap.error("--panel-password is a server startup option")
+        try:
+            if args.set_panel_password:
+                if not sys.stdin.isatty():
+                    ap.error("--set-panel-password needs an interactive terminal")
+                password = getpass.getpass("New panel password: ")
+                if password != getpass.getpass("Confirm panel password: "):
+                    ap.error("passwords did not match")
+                qoder_settings.set_panel_password(ACCOUNTS_DIR, password)
+                print("Panel password set; existing panel sessions are invalidated.")
+            elif args.backup_accounts is not None:
+                count = _write_local_account_backup(ACCOUNTS_DIR, args.backup_accounts)
+                print("Local backup written (%d accounts)." % count)
+            else:
+                if not args.credential_realm:
+                    ap.error("--import-local-credential requires --credential-realm")
+                try:
+                    pool = qoder_accounts.AccountPool(ACCOUNTS_DIR)
+                    pool.load()
+                    qoder_accounts.import_local_credential_file(args.import_local_credential,
+                        args.credential_realm, args.credential_format or "cli")
+                except Exception:
+                    ap.error("local credential import failed: check path, permissions, format and companion files")
+                print("Local credential imported. Restart the gateway to reload accounts.")
+        except (ValueError, OSError, EOFError) as exc:
+            ap.error(str(exc))
+        return
     if qoder_accounts.vpc_config_error():
         sys.stderr.write(
             "[ERROR] invalid QD_CN_VPC_ENDPOINT: %s\n"
@@ -15281,31 +15845,27 @@ def main():
 
     API_KEY = args.api_key
     SYSTEM_PROMPT = args.system_prompt
-    if args.accounts_dir:
-        ACCOUNTS_DIR = os.path.abspath(args.accounts_dir)
-    # LAN 模式绝不能带默认密钥：网关花的是账号自己的上游额度，
-    # 可猜的默认值等于让全网段的人白嫖。首次生成一次并持久化。
-    if args.lan and not API_KEY:
-        API_KEY, API_KEY_GENERATED = qoder_settings.ensure_launcher_key(
-            ACCOUNTS_DIR)
-    # 面板保存的 Key 优先于自动生成的 LAN Key（.bat 重启后浏览器改动仍生效）；
-    # 命令行 --api-key 依然最高优先级。
+    NETWORK_AUTH_REQUIRED = args.lan or not _is_loopback(args.host)
     global API_KEY_FILE_SET
     saved_key, key_from_panel = qoder_settings.api_key_override(ACCOUNTS_DIR)
     if key_from_panel and not args.api_key:
         API_KEY = saved_key
         API_KEY_FILE_SET = True
-    if args.panel_password:
-        qoder_settings.set_panel_password(ACCOUNTS_DIR, args.panel_password)
+    # A persisted empty legacy key may disable auth only on a local listener.
+    if NETWORK_AUTH_REQUIRED and not API_KEY:
+        try:
+            API_KEY, _ = qoder_settings.ensure_launcher_key(ACCOUNTS_DIR)
+        except OSError:
+            ap.error("could not read or save gateway settings; server not started")
+    if args.panel_password is not None:
+        try:
+            qoder_settings.set_panel_password(ACCOUNTS_DIR, args.panel_password)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
         log("panel      : password set from --panel-password")
     elif qoder_settings.panel_password_is_default(ACCOUNTS_DIR):
-        log("panel      : password is still the default 'admin' - change it "
-            "in the panel")
-        if args.host == "0.0.0.0":
-            log("SECURITY   : LAN mode + default panel password 'admin' - "
-                "anyone on this network can log in and read your API key. "
-                "Change it in the panel, or restart with --panel-password.",
-                level="WARN")
+        log("panel locked: run python qoder_proxy.py --set-panel-password "
+            "locally with the same accounts directory", level="WARN")
 
     POOL = qoder_accounts.AccountPool(ACCOUNTS_DIR, log=log)
     POOL.load()
@@ -15420,18 +15980,9 @@ def main():
             print("    API       : http://%s:%s/v1" % (ip, args.port))
             print("    Dashboard : http://%s:%s/" % (ip, args.port))
         print()
-        print("    API Key   : %s" % API_KEY)
-        if API_KEY_GENERATED:
-            print("                (newly generated & saved to "
-                  "accounts/settings.json)")
-        else:
-            print("                (reused from accounts/settings.json)")
-        print()
-        print("    Open the dashboard (key already included):")
-        print("      http://%s:%s/?key=%s" % (ips[0], args.port, API_KEY))
-        print()
-        print("    Clients: Base URL = the API address above, then paste "
-              "the key.")
+        print("    Clients: use the API address and a configured API key.")
+        print("    Manage keys in the authenticated panel. If auto-generated,")
+        print("    the launcher key is stored in the server's accounts/settings.json.")
         print()
         if IS_WINDOWS:
             print("    If nothing can connect, allow python through the")
@@ -15496,7 +16047,7 @@ def main():
             print()
             raise SystemExit(1)
     log("listening  : http://%s:%d/v1  (api key: %s)"
-        % (args.host, args.port, "on" if API_KEY else "off"))
+        % (args.host, args.port, "on" if auth_required() else "off"))
     log("dashboard  : http://%s:%d/" % (args.host, args.port))
     # 面板「关闭网关」只允许作用于本进程真正在服务的监听器：把它登记下来，
     # schedule_shutdown() 才有对象可关（子进程/测试里会是 None）。

@@ -190,13 +190,13 @@ check("cn-only: gm51model present, absent from intl",
       "gm51model" in cn_keys and "gm51model" not in intl_keys)
 intl_en = {m["key"] for m in C.STATIC_INTL_MODELS if m.get("enable")}
 cn_en = {m["key"] for m in C.STATIC_CN_MODELS if m.get("enable")}
-check("intl enabled flags include QoDuck launch state",
-      intl_en == {"qmodel_38max", "qfmodel", "lmodel"}, sorted(intl_en))
+check("intl enabled flags include launch and event models",
+      intl_en == {"qmodel_38max", "qfmodel", "lmodel", "HungerG"}, sorted(intl_en))
 check("cn all 15 enabled", len(cn_en) == 15, sorted(cn_en))
 # 全量列出（不按 enable 过滤）
 merged_i = P.merge_catalog([], realm="intl")
 merged_c = P.merge_catalog([], realm="cn")
-check("merge keeps FULL intl list (18, no enable filtering)", len(merged_i) == 18,
+check("merge keeps FULL intl list (19, no enable filtering)", len(merged_i) == 19,
       len(merged_i))
 check("merge keeps FULL cn list (15)", len(merged_c) == 15, len(merged_c))
 # 清单以官方动态/本机目录为准（桌面版此刻显示什么就显示什么）
@@ -2377,7 +2377,7 @@ def _camp_for(uid):
                               "required_achievement_key": "", "achievement_completed": True,
                               "unavailable_reason": "REDEMPTION_CODE_OUT_OF_STOCK",
                               "placements": []}]
-    return base                    # c24：列表里没有该活动 = 无资格
+    return base                    # c24：上游未展示，不等于无资格
 
 
 A.Account.campaigns = lambda self, force=False: _camp_for(self.uid[:3])
@@ -2395,9 +2395,9 @@ finally:
 check("聚合为每个活动一行（3 个账号只出 1 行活动）",
       len(_rows24) == 1 and _rows24[0]["task_code"] == "campaign:act-cup", _rows24)
 _desc24 = _rows24[0]["description"]
-check("描述里逐账号标注：可领/名额发完/无资格",
+check("描述里逐账号标注：可领/名额发完/上游未展示",
       "可领 1/3：可领号" in _desc24 and "名额发完 1/3：补货号" in _desc24
-      and "无资格(不在定向) 1/3：无资格号" in _desc24, _desc24)
+      and "上游未展示 1/3：无资格号" in _desc24, _desc24)
 check("聚合行状态：有可领账号 -> 待领奖",
       _rows24[0]["status"] == "completed" and _rows24[0]["reward_text"] == "兑换码 ×1",
       _rows24[0])
@@ -4159,6 +4159,7 @@ import http.server as _hs38
 import threading as _th38
 import urllib.error as _ue38
 import urllib.request as _ur38
+import tempfile as _tf38
 
 _FC38 = []                                   # fetch_credits 桩计数（命门）
 _ORIG_FETCH38 = A.Account.fetch_credits
@@ -4171,7 +4172,11 @@ def _stub_fetch38(self, *a, **k):
 
 A.Account.fetch_credits = _stub_fetch38
 _ORIG_G38 = {_k: getattr(P, _k, None)
-             for _k in ("POOL", "API_KEY", "API_KEY_FILE_SET")}
+             for _k in ("POOL", "API_KEY", "API_KEY_FILE_SET", "ACCOUNTS_DIR", "PANEL")}
+_D38 = _tf38.TemporaryDirectory(prefix="qd-panel-38-")
+P.ACCOUNTS_DIR = _D38.name
+P.PANEL = P.qoder_settings.PanelSessions(lambda: P.ACCOUNTS_DIR)
+P.qoder_settings.set_panel_password(P.ACCOUNTS_DIR, "fixture-panel-password")
 
 
 class _Pool38(object):
@@ -4336,6 +4341,7 @@ finally:
     A.Account.fetch_credits = _ORIG_FETCH38
     for _k, _v in _ORIG_G38.items():
         setattr(P, _k, _v)
+    _D38.cleanup()
 
 print()
 print("[40] P0-1 事实性限额护栏：配置层 A1-A5 + 守卫方法 B1-B6（判据照抄文档 §5.1/§5.2）")
