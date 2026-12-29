@@ -76,7 +76,7 @@ from qoder_accounts import (get_realm_config, gateway_candidates,
                             local_vm_status)
 from pathlib import Path
 
-VERSION = "1.10.8-wangxinleo"
+VERSION = "1.10.10-wangxinleo"
 
 CURRENT_REALM = os.environ.get("QD_PROXY_DEFAULT_REALM", "cn")
 
@@ -2598,6 +2598,8 @@ def runtime_settings_view():
     return {
         "panel_password_is_default":
             qoder_settings.panel_password_is_default(ACCOUNTS_DIR),
+        "panel_password_legacy_default":
+            qoder_settings.panel_password_legacy_default(ACCOUNTS_DIR),
         "api_key_set": bool(key),
         "api_key_set_by_panel": API_KEY_FILE_SET,
         "api_key_masked": masked,
@@ -3302,6 +3304,83 @@ def read_dynamic_models(realm=None):
     account = POOL.pick(realm=r) if POOL else None
     if account is None:
         return []
+    # 桌面 0.6.12 worker：模型清单新增 /qsvr/api/v3/model/list?categories=qcode
+    # （原始访问令牌鉴权），但它只返回编程模型子集（实测 3 个）；旧 v2 签名接口
+    # 返回全量目录（实测 16 个）。两者合并：v3 条目优先（最新字段），v2 补全其余。
+    v3 = _read_dynamic_models_v3(r, account)
+    v2 = _read_dynamic_models_v2(r, account)
+    if not v3:
+        return v2
+    merged, seen = [], set()
+    for mid, meta in v3:
+        if mid not in seen:
+            seen.add(mid)
+            merged.append((mid, meta))
+    for mid, meta in v2:
+        if mid not in seen:
+            seen.add(mid)
+            merged.append((mid, meta))
+    return merged
+
+
+def _read_dynamic_models_v3(r, account):
+    """新版桌面端模型目录：GET {gateway}/qsvr/api/v3/model/list?categories=qcode。
+
+    只需原始访问令牌 Authorization: Bearer <token> + Cosy-ClientType/Version/
+    MachineOS/MachineId；不走 COSY 签名。响应 {"qcode":[...]}（结构同旧 chat
+    条目）。企业 VPC 不调用（V3 仅公网网关提供）。
+    """
+    if qoder_accounts.account_realm_config(account).get("vpc_instance"):
+        return []
+    cfg = qoder_accounts.account_realm_config(account)
+    bases = []
+    try:
+        bases.append(gateway_candidates(r, cfg)[0].rstrip("/"))
+    except Exception:
+        pass
+    if r == "intl" and "https://api.qoder.sh" not in bases:
+        bases.append("https://api.qoder.sh")
+    url_path = "/qsvr/api/v3/model/list?categories=qcode"
+    for base in bases:
+        try:
+            raw_url = base + url_path
+            headers = {
+                "accept": "application/json",
+                "accept-encoding": "identity",
+                "authorization": "Bearer " + (account.access_token or ""),
+                "cosy-clienttype": qoder_sign.COSY_CLIENT_TYPE,
+                "cosy-version": qoder_sign.COSY_VERSION,
+                "cosy-machineos": qoder_sign.COSY_MACHINE_OS,
+                "cosy-machineid": qoder_sign.derive_id(account.uid, "machine"),
+                "user-agent": qoder_sign.COSY_USER_AGENT,
+            }
+            url = validate_public_http_url(raw_url)
+            req = urllib.request.Request(url, method="GET", headers=headers)
+            # 统一走 qoder_accounts 的代理感知 opener（公网/环境代理都生效）
+            with qoder_accounts._opener_for_request().open(req, timeout=10) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            rows = payload.get("qcode") if isinstance(payload, dict) else None
+            if not isinstance(rows, list) or not rows:
+                continue
+            out = []
+            for m in rows:
+                if not isinstance(m, dict) or not m.get("key"):
+                    continue
+                row = dict(m)
+                row["id"] = m["key"]
+                row.setdefault("name", m.get("display_name") or m["key"])
+                row.setdefault("display_name", m.get("display_name") or m["key"])
+                out.append((m["key"], row))
+            if out:
+                log("model discovery ok (v3 qcode): %d models from %s" % (len(out), r))
+                return out
+        except Exception as exc:
+            log("model discovery v3 failed on %s: %s" % (base, exc))
+    return []
+
+
+def _read_dynamic_models_v2(r, account):
+    """旧版模型目录（COSY 签名 GET /algo/api/v2/model/list?Encode=1）—— v3 失败时回退。"""
     # 签名以 qoder_encode("{}") 作为 body 参与 MD5；请求同样携带该 body。
     sign_body = qoder_encode(b"{}")
     payload = None
@@ -6939,6 +7018,7 @@ def _flatten_content_text(content):
 # 这里只削减**历史**（当前轮的 tool 结果必须完整保留）：信封前缀
 # （TOOL_RESULT_MARKER + name + "]\n"）逐字节不变，只动正文。
 TOOL_RESULT_KEEP_DEFAULT = 2000        # 单侧保留字符数（默认值，可由环境覆盖）
+TOOL_RESULT_KEEP_TAIL_DEFAULT = 3      # tail 模式默认保护的最近工具结果条数（issue #185）
 _TOOL_RESULT_SHRINK_MARGIN = 200       # 削后至少要省这么多字符，才值得加省略标记
 
 
@@ -6998,13 +7078,15 @@ def _shrink_tool_result(text, keep):
     # issue #48：省略标记必须是**固定串**——带字数会让「同一条工具结果」
     # 在不同轮次产生不同字节（内容一旦变化/重试，数字就变），直接打断上游
     # 前缀缓存。字数信息换不来什么，去掉。
+    # issue #185：标记要中性，工具结果不只来自命令（读文件 / 查资料 / 列表）。
+    # 仍然必须是固定串、不含字数，保住 #48 的前缀缓存稳定性。
     marker = ("\n[[qoder-proxy: 已省略中间内容；"
-              "需要完整内容请重新执行该命令]]\n")
+              "如需完整内容，请重新调用对应工具或读取原始内容]]\n")
     return head + marker + tail
 
 
 def _tool_result_scope():
-    """削减范围策略（issue #48）：返回 ("tail", N) / ("all", 0) / ("turn", 0)。
+    """削减范围策略（issue #48 / #185）：返回 ("tail", N) / ("all", 0) / ("turn", 0)。
 
     为什么需要它：旧规则 `_current_turn_start` 会随请求形态**滑动**——
     连续工具调用时 `_cur_start=1`（全不削），用户插一句话后 `_cur_start` 跳到
@@ -7012,12 +7094,14 @@ def _tool_result_scope():
     序列化成不同字节，上游前缀缓存从第一条被削处开始整段失效（实测命中率
     从 95-99% 掉到 8%）。
 
-    新默认 `tail`：只保护**最后 N 条**工具结果（默认 1），更早的一律削——
-    同一结果一旦被削，字节里不再有任何随轮次变化的成分（标记已改固定串），
-    因此只有「从最后一条滑出保护窗」的那一条会变，缓存中断点被限制在一处。
+    新默认 `tail`：只保护**最后 N 条**工具结果（issue #185 起默认 3），更早的
+    一律削——同一结果一旦被削，字节里不再有任何随轮次变化的成分（标记已固定
+    串），因此只有「滑出保护窗」的那一条会变，缓存中断点被限制在一处。
+    保护最近 3 条能覆盖一轮并行工具调用和紧接着的追问；仍需要完整历史的重型
+    agent 可以设 QD_TOOL_RESULT_KEEP=0 完全关闭削减。
 
     环境变量 QD_TOOL_RESULT_SCOPE：
-      tail（默认） 保护最后 QD_TOOL_RESULT_KEEP_TAIL 条（默认 1）
+      tail（默认） 保护最后 QD_TOOL_RESULT_KEEP_TAIL 条（默认 3）
       all          全部削减（缓存最稳，但当轮长输出也会被截）
       turn         旧行为（当前轮全保，形态相关——仅兼容用）
     """
@@ -7027,9 +7111,9 @@ def _tool_result_scope():
     if scope in ("turn", "history", "legacy", "current"):
         return "turn", 0
     try:
-        n = int(os.environ.get("QD_TOOL_RESULT_KEEP_TAIL") or 1)
+        n = int(os.environ.get("QD_TOOL_RESULT_KEEP_TAIL") or TOOL_RESULT_KEEP_TAIL_DEFAULT)
     except Exception:
-        n = 1
+        n = TOOL_RESULT_KEEP_TAIL_DEFAULT
     return "tail", max(0, n)
 
 
@@ -7165,11 +7249,30 @@ def structured_tool_history_enabled(model="", model_key="", realm="",
     return False
 
 
+def _merge_system_messages_enabled():
+    """Whether all system/developer messages are merged into one prompt (issue #184).
+
+    Default on. QD_MERGE_SYSTEM_MESSAGES=0 / off / false / no / disable disables
+    it and restores the old "first non-empty system message wins" behaviour.
+    Read per call so tests and operators can flip it without a restart of the
+    module-level switch.
+    """
+    raw = os.environ.get("QD_MERGE_SYSTEM_MESSAGES")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in ("0", "off", "false", "no", "disable",
+                                           "disabled")
+
+
 def flatten_messages(messages, keep_reasoning=False, structured=False):
     """把客户端会话压平成 Qoder 上游可接受的 {role, content} 序列。
 
     返回 (system_text, flat_msgs, images)：
-      - 首个 system/developer 消息抽为 system_text（模板 system 的替换源）
+      - 所有 system/developer 消息按出现顺序用空行合并成 system_text（模板 system 的
+        替换源）；issue #184：pydantic-ai 等客户端把每条 instruction 单独发成一条
+        system 消息，旧实现只取第一条会静默丢掉后面的指令栈。没有 system 消息
+        （或内容全为空）时仍为 None，回退规则不变。QD_MERGE_SYSTEM_MESSAGES=0 /
+        off 可回退到旧的「只取第一条」行为。
       - user/assistant 原位保留（content 压平为字符串）
       - tool 结果：structured=True 时保留 {role:"tool", tool_call_id, content}
         （content 恒为空字符串而非 null——task-31 实测 null 会让上游转换层丢掉
@@ -7184,13 +7287,15 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
         backfill_reasoning_content 的兼容处理在真实请求路径上完全失效。
     """
     system_text = None
+    _system_parts = []
+    _merge_system = _merge_system_messages_enabled()
     flat, images = [], []
     # 暴露面削减只作用于历史（当前轮的 tool 结果必须完整保留）。
     _keep = _tool_result_keep_chars()
     # issue #48：削减范围必须**与请求形态无关**。旧规则按「当前轮起点」滑动，
     # 用户每发一条消息就把全部历史工具结果重削一遍 -> 同一条消息在不同轮次
     # 序列化成不同字节 -> 上游前缀缓存整段失效（实测命中率 95%+ -> 8%）。
-    # 新默认 tail：只保护最后 N 条工具结果，更早的一律削（且削后字节恒定）。
+    # 新默认 tail：只保护最后 N 条工具结果（#185 起 N=3），更早的一律削（且削后字节恒定）。
     _scope, _tail_n = _tool_result_scope()
     _protect = set()
     if _keep:
@@ -7209,8 +7314,11 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
         images.extend(imgs)
         text = sanitize_text(text) if isinstance(text, str) else text
         if role in ("system", "developer"):
-            if system_text is None and text:
-                system_text = text
+            if text:
+                if _merge_system:
+                    _system_parts.append(text)
+                elif system_text is None:
+                    system_text = text
             continue
         if role == "tool":
             name = ""
@@ -7287,6 +7395,8 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
             flat.append(item)
         elif role:  # 未知角色一律降级为 user，不静默丢弃
             flat.append({"role": "user", "content": text or ""})
+    if _merge_system and _system_parts:
+        system_text = "\n\n".join(_system_parts)
     return system_text, flat, images
 
 
@@ -7360,6 +7470,9 @@ def build_qoder_body(payload, account, model_key, realm=None, conversation=None)
     """
     r = realm or (account.realm if account else CURRENT_REALM)
     body = copy.deepcopy(BASEPROMPT)   # isolate nested template without a JSON round trip
+    # 桌面 app 档案（0.6.12 worker）：session_type=app；旧 CLI 档案保留 qodercli。
+    if qoder_sign.COSY_PROFILE not in ("cli", "legacy"):
+        body["session_type"] = "app"
     messages = normalize_roles(payload.get("messages") or [])
     messages = sanitize_messages(messages)
     model = payload.get("model") or ""
@@ -7533,6 +7646,8 @@ def build_qoder_body(payload, account, model_key, realm=None, conversation=None)
         biz["begin_at"] = int(time.time() * 1000)
     biz["name"] = (prompt[:30] if prompt else "chat")
     biz.setdefault("product", "cli")
+    if qoder_sign.COSY_PROFILE not in ("cli", "legacy"):
+        biz["product"] = "app"
     biz.setdefault("type", "agent")
     biz.setdefault("stage", "start")
     # 计费归属（2026-10-30 实测，Kimi-K3.1-Pro 被 qoder 后台记成 auto 的根因）：
@@ -7890,6 +8005,159 @@ def queue_fields(detail):
         if type(value) is int and 0 <= value <= 86400:
             result[key] = value
     return result
+
+
+QUEUE_STATUS_PATH = "/algo/api/v2/service/ask/queue/status"
+QUEUE_FINISH_PATH = "/algo/api/v2/service/ask/finish?Encode=1"
+
+
+def _queue_protocol_enabled():
+    raw = str(os.environ.get("QD_QUEUE_PROTOCOL") or "1").strip().lower()
+    return raw not in ("0", "off", "false", "no", "disable", "disabled")
+
+
+def _queue_state_from_payload(value):
+    """从 queue/status 响应中提取队列状态（Magpie queueState 同构）。"""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    todo = [value]
+    seen = set()
+    while todo:
+        obj = todo.pop(0)
+        if isinstance(obj, str):
+            # 嵌套消息常是 JSON 字符串（data.result.message / body 等），需继续展开
+            try:
+                obj = json.loads(obj)
+            except (TypeError, ValueError, RecursionError):
+                continue
+        if not isinstance(obj, dict):
+            continue
+        marker = id(obj)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        def _flag(v):
+            if isinstance(v, bool):
+                return v
+            if isinstance(v, str):
+                return True if v.lower() == "true" else (False if v.lower() == "false" else None)
+            return None
+        is_q = _flag(obj.get("isQueued"))
+        svc = _flag(obj.get("serviceAvailable"))
+        if is_q is not None or svc is not None:
+            out = {"isQueued": is_q, "serviceAvailable": svc}
+            for k in ("modelKey", "queueType", "subCode"):
+                if isinstance(obj.get(k), str) and obj[k]:
+                    out[k] = obj[k]
+            for k in ("queueCount", "retryAfterSeconds", "waitTime"):
+                v = obj.get(k)
+                if type(v) is int and 0 <= v <= 86400:
+                    out[k] = v
+            return out
+        for k in ("data", "result", "message", "body"):
+            v = obj.get(k)
+            if isinstance(v, (dict, str)):
+                todo.append(v)
+    return None
+
+
+def _queue_status_request(account, request_set_id, model_key, queue_type,
+                          request_id, session_id, timeout=10):
+    """官方排队协议：GET /algo/api/v2/service/ask/queue/status。失败返回 None。"""
+    try:
+        base = gateway_candidates(account.realm,
+                                  qoder_accounts.account_realm_config(account))[0].rstrip("/")
+        q = {"requestSetId": request_set_id, "modelKey": model_key}
+        if queue_type:
+            q["queueType"] = queue_type
+        raw_url = base + QUEUE_STATUS_PATH + "?" + urllib.parse.urlencode(q)
+        sess = SESSIONS.get(account)
+        headers = sess.headers("", raw_url, model_key="", sse=False,
+                               accept="application/json")
+        headers.pop("content-type", None)
+        headers.pop("Content-Type", None)
+        headers["X-Request-ID"] = request_id
+        headers["X-Session-ID"] = session_id
+        url = validate_public_http_url(raw_url)
+        req = urllib.request.Request(url, method="GET", headers=headers)
+        opener = (qoder_accounts._opener_for_request().open
+                  if qoder_accounts.account_realm_config(account).get("vpc_instance")
+                  else urllib.request.urlopen)
+        with opener(req, timeout=timeout) as resp:
+            raw = resp.read(65536).decode("utf-8", "replace")
+        return _queue_state_from_payload(raw)
+    except Exception as exc:
+        log("queue status unavailable: %s" % type(exc).__name__, level="DEBUG", tag="chat")
+        return None
+
+
+def _queue_finish_lease(account, model_key, request_set_id, began_ms=None):
+    """官方排队租约释放：POST /algo/api/v2/service/ask/finish?Encode=1（best effort）。"""
+    if not request_set_id:
+        return False
+    try:
+        base = gateway_candidates(account.realm,
+                                  qoder_accounts.account_realm_config(account))[0].rstrip("/")
+        raw_url = base + QUEUE_FINISH_PATH
+        elapsed = max(0, int(time.time() * 1000 - (began_ms or time.time() * 1000)))
+        payload = json.dumps({"model_key": model_key, "request_set_id": request_set_id,
+                              "user_id": account.uid, "time_consumed": elapsed},
+                             separators=(",", ":"))
+        wire = qoder_encode(json.dumps({"payload": payload, "encodeVersion": "1"},
+                                       separators=(",", ":")).encode("utf-8"))
+        sess = SESSIONS.get(account)
+        headers = sess.headers(wire, raw_url, model_key="", sse=False,
+                               accept="application/json")
+        headers["content-type"] = "application/json"
+        url = validate_public_http_url(raw_url)
+        req = urllib.request.Request(url, data=wire.encode("utf-8"), method="POST",
+                                     headers=headers)
+        opener = (qoder_accounts._opener_for_request().open
+                  if qoder_accounts.account_realm_config(account).get("vpc_instance")
+                  else urllib.request.urlopen)
+        with opener(req, timeout=4) as resp:
+            resp.read(2048)
+        return True
+    except Exception:
+        return False
+
+
+def _queue_wait_step(account, model_key, request_set_id, request_id, session_id,
+                     qinfo, seconds):
+    """按官方 queue/status 轮询等待一轮；状态接口不可用时退回原 sleep 行为。"""
+    seconds = max(0.0, float(seconds or 0))
+    if not _queue_protocol_enabled() or not request_set_id:
+        time.sleep(seconds + 1 + random.uniform(0, QUEUE_WAIT_JITTER_SECS))
+        return False
+    qinfo = qinfo or {}
+    queue_type = qinfo.get("queueType") or qinfo.get("queue_type") or ""
+    retry = qinfo.get("retryAfterSeconds") or qinfo.get("retry_after") or seconds or 30
+    deadline = time.time() + max(1.0, seconds)
+    first = True
+    while time.time() < deadline:
+        if not first:
+            pause = min(max(float(retry or 30), 0.5), 30.0,
+                        max(0.0, deadline - time.time()))
+            if pause > 0:
+                time.sleep(pause)
+        first = False
+        state = _queue_status_request(account, request_set_id, model_key, queue_type,
+                                      request_id, session_id)
+        if state is None:
+            remaining = deadline - time.time()
+            if remaining > 0:
+                time.sleep(remaining)
+            return False
+        if state.get("isQueued") is False and state.get("serviceAvailable") is not False:
+            return True
+        if isinstance(state.get("retryAfterSeconds"), int) and state["retryAfterSeconds"] > 0:
+            retry = state["retryAfterSeconds"]
+        if state.get("serviceAvailable") is False:
+            retry = max(float(retry or 30), 5.0)
+    return False
 
 
 def _queue_observation_prune(now):
@@ -8926,6 +9194,15 @@ def should_retry_envelope(exc, emitted_bytes, attempt, usage_ctx=None):
         return attempt < min(1, TRANSIENT_MAX_RETRIES) and _take_image_retry(usage_ctx)
     _q = _envelope_queue_wait(exc)
     if _q > 0:
+        # 排队信封：释放上次 10605 留下的租约（官方客户端重发前先 finish）
+        acct = getattr(exc, "_qd_account", None)
+        if acct is not None and _queue_protocol_enabled():
+            try:
+                _queue_finish_lease(acct, getattr(exc, "_qd_model_key", ""),
+                                    getattr(exc, "_qd_request_set_id", ""),
+                                    getattr(exc, "_qd_queue_began", None))
+            except Exception:
+                pass
         # queue: wait per retryAfterSeconds, allow more rounds than transient
         return (_q <= QUEUE_WAIT_MAX_SECS
                 and attempt < max(QUEUE_MAX_ROUNDS, TRANSIENT_MAX_RETRIES))
@@ -9605,6 +9882,10 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     usage_ctx["_queue_probe_account"] = account
                 qwait = _queue_wait_seconds(detail)
                 if usage_ctx.get("_queue_probe_once"):
+                    if qwait > 0 and _queue_protocol_enabled():
+                        # 探活也要归还排队租约，否则账号一直挂着未完成的 lease
+                        _queue_finish_lease(account, model_key,
+                                            body_obj.get("request_set_id"), queue_start * 1000)
                     _team_release(account, _team_lease)
                     _team_lease = None
                     if qwait > 0:
@@ -9626,7 +9907,15 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                         on_queue(qwait, detail, queue_tries, QUEUE_MAX_ROUNDS)
                     except Exception:
                         pass
-                    time.sleep(qwait + 1 + random.uniform(0, QUEUE_WAIT_JITTER_SECS))
+                    qinfo = queue_fields(detail) or {}
+                    qtype = qinfo.get("queue_type") if qinfo.get("queue_type") != "unknown" else ""
+                    _queue_wait_step(account, model_key, body_obj.get("request_set_id"),
+                                     body_obj.get("request_id"), body_obj.get("session_id"),
+                                     {"queueType": qtype, "retryAfterSeconds": qwait}, qwait)
+                    if queue_tries >= QUEUE_MAX_ROUNDS:
+                        # 预算耗尽：归还租约（Magpie giveUp -> queueFinish），避免账号卡死在队列里
+                        _queue_finish_lease(account, model_key,
+                                            body_obj.get("request_set_id"), queue_start * 1000)
                     continue
                 if qwait > 0 and queue_mode() != "wait":
                     raise UpstreamQueued(qwait, detail,
@@ -9637,8 +9926,14 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                         "(round %d/%d)"
                         % (account.uid[:8], model, qwait, queue_tries,
                            QUEUE_MAX_ROUNDS), level="WARN", tag="chat")
-                    # 抖动 0~2s：多客户端同时被唤醒会一起打同一队列
-                    time.sleep(qwait + 1 + random.uniform(0, QUEUE_WAIT_JITTER_SECS))
+                    qinfo = queue_fields(detail) or {}
+                    qtype = qinfo.get("queue_type") if qinfo.get("queue_type") != "unknown" else ""
+                    _queue_wait_step(account, model_key, body_obj.get("request_set_id"),
+                                     body_obj.get("request_id"), body_obj.get("session_id"),
+                                     {"queueType": qtype, "retryAfterSeconds": qwait}, qwait)
+                    if queue_tries >= QUEUE_MAX_ROUNDS:
+                        _queue_finish_lease(account, model_key,
+                                            body_obj.get("request_set_id"), queue_start * 1000)
                     continue
                 # 429/401/403 与客户端参数错：立即进入分类，不重试
                 if exc.code in (429, 401, 403):
@@ -9727,6 +10022,10 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
             try:
                 resp._qd_model_audit = usage_ctx
                 resp._qd_queue_scope = _queue_scope(account, model_key, raw_url)
+                resp._qd_account = account
+                resp._qd_model_key = model_key
+                resp._qd_request_set_id = body_obj.get("request_set_id") or ""
+                resp._qd_queue_began = queue_start * 1000
             except (AttributeError, TypeError):
                 pass
             if _team_lease:
@@ -10088,8 +10387,15 @@ def iter_inner_sse(resp, holder=None, *, chat_display=False):
                 raise UpstreamStatus(status, _MODEL_REJECTION_DETAIL)
             note_queue_observation(scope, body)
             limit = 8192 if holder and holder.get("_queue_probe_once") else 400
-            raise UpstreamStatus(status, body if isinstance(body, str)
-                                 else json.dumps(outer, ensure_ascii=False)[:limit])
+            _qerr = UpstreamStatus(status, body if isinstance(body, str)
+                                   else json.dumps(outer, ensure_ascii=False)[:limit])
+            _acct = getattr(resp, "_qd_account", None)
+            if _acct is not None:
+                _qerr._qd_account = _acct
+                _qerr._qd_model_key = getattr(resp, "_qd_model_key", "")
+                _qerr._qd_request_set_id = getattr(resp, "_qd_request_set_id", "")
+                _qerr._qd_queue_began = getattr(resp, "_qd_queue_began", None)
+            raise _qerr
         if not isinstance(body, str):
             continue
         if body == "[DONE]":
@@ -12062,6 +12368,8 @@ class Handler(BaseHTTPRequestHandler):
                 "panel_password_required": True,
                 "panel_password_is_default":
                     qoder_settings.panel_password_is_default(ACCOUNTS_DIR),
+                "panel_password_legacy_default":
+                    qoder_settings.panel_password_legacy_default(ACCOUNTS_DIR),
                 "authenticated": self._panel_ok(),
             }
             info["api_key_set"] = bool(API_KEY)

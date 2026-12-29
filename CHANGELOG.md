@@ -8,7 +8,28 @@
 - 补丁号累计到 **14** 之后，下一次发布升**次版本**并把补丁号归零：
   1.6.14 → **1.7.0**（不是 1.6.15，也不是 1.7.14）。
 - 主版本号只在确有破坏性变更时才动。
-- 本次正式版本 **1.10.8**：思考档位可诊断性与 MiniMax 结构化工具历史。
+- 本次正式版本 **1.10.10**：桌面端 0.6.12（worker 1.2.2-hotfix.2）协议对齐、模型目录 v3 与排队租约协议。
+
+## v1.10.10 — 桌面端 0.6.12 协议对齐、模型目录 v3 与排队租约协议
+
+- 对齐 Qoder 当前官方客户端（2026-12-23 发布的桌面端 **0.6.12**，内置 worker runtime **1.2.2-hotfix.2**；官方 CLI `@qoder-ai/qodercli` / `@qodercn-ai/qoderclicn` **1.2.5** 内嵌同一份 worker）：
+  - `Cosy-Version` / 签名 payload `cosyVersion` / `business.version` 默认从 `1.1.75` 升到 **`1.2.2-hotfix.2`**；`QD_COSY_VERSION` 仍可覆盖。
+  - 默认请求档案改为桌面 app：`Cosy-ClientType: 10`、`Cosy-Business-Product: app`、`Cosy-Scene: app`、`Cosy-Data-Policy: disagree`；请求体 `session_type: app`、`business.product: app`（Magpie 0.2.100+ 同款；`QD_COSY_PROFILE=cli` 可回退旧 CLI 形态：5 / cli / assistant / agree）。
+  - 请求头按官方两套形状区分：聊天（SSE）不带 `Cosy-ClientIp`，`Cosy-MachineToken/Type/Code` 优先取已缓存的原生 UMID 机器身份（无缓存则回退账号派生值），带 `Cosy-MachineHostname`；模型清单等非 SSE 请求带 `Cosy-ClientIp=machineId`、`Cosy-MachineToken=machineId`、`Cosy-MachineType=5`。
+  - 原生身份读取改为**只读缓存**（新增 `cached_machine_identity()`），请求热路径不再触发 `runtime-info` 子进程与多数表决（修复每次拼头潜在秒级阻塞）。
+- 网关域名对齐桌面端 0.6.12 站点表：国际版推理与 openapi 首选 **`https://api.qoder.sh`**（回退 `api3/api2/api1.qoder.sh` 与旧 `openapi.qoder.sh`）；国内版新增 `gateway.qoder.com.cn` 作为 openapi 回退。
+- 模型目录新增新版接口 `GET {gateway}/qsvr/api/v3/model/list?categories=qcode`（原始访问令牌 `Authorization: Bearer <token>` + Cosy-ClientType/Version/MachineOS/MachineId，桌面端 worker 同款）；实测该接口只返回 3 个编程模型（Qwen4-Max / Qwen3.8-Max / Qwen3.8-Flash），因此与旧 v2 全量接口（16 个）**合并**：v3 条目优先、v2 补全，目录不缩水且拿到最新字段；v3 失败自动回退 v2；企业 VPC 不调用公网 v3。真实账号实测 `/v1/models` 与 `/v1/chat/completions` 均经新链路正常路由。
+- 新增官方排队租约协议（`QD_QUEUE_PROTOCOL=1` 默认开）：10605 排队时用 `GET /algo/api/v2/service/ask/queue/status?requestSetId=&modelKey=&queueType=` 轮询（`isQueued=false` 且 `serviceAvailable≠false` 才重发）；等满预算/探活放弃时 `POST /algo/api/v2/service/ask/finish?Encode=1` 释放租约，避免账号长期挂在 p2/p4 队列（Magpie plugins#1560 同款根因）。`QD_QUEUE_PROTOCOL=0` 退回纯 sleep。
+- 新增回归套件 `tests/_test_issue189_qoder_0612.py`（47 项）；旧测试里钉住旧版本/旧网关顺序的断言同步更新到官方新版。全量 180 套 5546 项通过。
+- 升级无需迁移。再次把 `QD_COSY_PROFILE=cli` 即可回到旧 CLI 档案。
+
+## v1.10.9 — 多条系统指令、工具结果保护与额度加权路由
+
+- #184：Chat Completions / Responses 入口的多条 `system` / `developer` 消息按出现顺序用空行合并成一条系统提示词（此前只保留第一条，pydantic-ai 的指令栈会整段丢失）。`QD_MERGE_SYSTEM_MESSAGES=0` / `off` 可回退旧行为；没有系统内容时回退规则不变。
+- #185：历史工具结果默认完整保护最近 **3** 条（`QD_TOOL_RESULT_KEEP_TAIL`，此前为 1），更早的结果仍按 `QD_TOOL_RESULT_KEEP` 头尾保留、中间省略；省略标记改为工具中性的「重新调用对应工具或读取原始内容」。`QD_TOOL_RESULT_KEEP=0` 可完全关闭截短，文档建议需要回看完整工具输出的 Agent 客户端使用。
+- #187：面板登录页与设置页区分「旧版内置默认口令 admin 已停用」与「从未设置密码」，给出一次性设置命令；升级不会重置自定义密码，旧版把密码设为 admin 的安装需在服务器终端重新设置至少 12 位的自定义密码。补故障排查文档，并修正排队轮数说明中的过期默认值。
+- #188：合并 PR #188（感谢 @cnszlijz）——同层路由新增 `credit-weighted-round-robin`，实际权重 = 账号固定权重 × 缓存的有效剩余额度，支持 `unknown_credit_weight`（默认 1）、预览与中英文面板文案。合并后修复：`weighted-round-robin` 的平滑状态键曾误带 `session_key`，导致新会话总是落到权重最大的账号（3:1 实测 40:0，已恢复 30:10）；退化全零账本（未知余额）不再被当作 0 而暂停，改走未知余额权重；补齐前端测试、英文键与回归套件。
+- 升级无需迁移。
 
 ## v1.10.8 — 思考档位可诊断性与 MiniMax 结构化工具历史
 

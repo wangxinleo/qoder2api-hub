@@ -1651,11 +1651,13 @@ check("daily row carries a jump url (campaignUrl or activities page)",
       _intl_row.get("jump_url"))
 
 print()
-print("[19] gateway host failover (official intl api3 -> api2/api1; CN single host)")
-# issue #64：官方 0.4.8 的 endpoint 缓存里 inference=api3、securityInference=api2，
-# api1 已不是候选首位（本机实测也常年超时）。断言随官方顺序更新。
-check("gateway_candidates: intl primary is api3 with api2/api1 fallbacks",
-      A.gateway_candidates("intl") == ["https://api3.qoder.sh",
+print("[19] gateway host failover (desktop 0.6.12 worker: intl api.qoder.sh -> api3/api2/api1; CN gateway)")
+# 桌面端 0.6.12 worker（runtime 1.2.2-hotfix.2）的 global 站点表：
+#   openApiBaseUrl = https://api.qoder.sh / gatewayBaseUrl = https://api.qoder.sh/qsvr
+# 旧的 api3/api2/api1 仍作为故障回退。断言随官方新版顺序更新。
+check("gateway_candidates: intl primary is api.qoder.sh with api3/api2/api1 fallbacks",
+      A.gateway_candidates("intl") == ["https://api.qoder.sh",
+                                       "https://api3.qoder.sh",
                                        "https://api2.qoder.sh",
                                        "https://api1.qoder.sh"],
       A.gateway_candidates("intl"))
@@ -1681,8 +1683,8 @@ class _Resp19(object):
 
 def _fake_urlopen19(req, timeout=None):
     _hits19.append(req.full_url)
-    # issue #64：官方顺序已改为 api3 主、api2 备 → 让主 host 失败，验证切到 api2。
-    if "api3.qoder.sh" in req.full_url:
+    # 新版官方首选 api.qoder.sh → 模拟主 host 传输失败，验证切到 api3.qoder.sh。
+    if req.full_url.startswith("https://api.qoder.sh/"):
         raise _ssl19.SSLError("simulated TLS EOF on primary host")
     return _Resp19()
 
@@ -1708,9 +1710,9 @@ finally:
 
 check("failover: request succeeded after primary host transport error",
       _err19 is None and _acc19.uid == "h19", _err19)
-check("failover: both hosts were tried in order (api3 then api2)",
-      len(_hits19) == 2 and "api3.qoder.sh" in _hits19[0]
-      and "api2.qoder.sh" in _hits19[1], _hits19)
+check("failover: both hosts were tried in order (api.qoder.sh then api3.qoder.sh)",
+      len(_hits19) == 2 and _hits19[0].startswith("https://api.qoder.sh/")
+      and "api3.qoder.sh" in _hits19[1], _hits19)
 check("failover: signature path unchanged across hosts",
       _hits19[0].split("?")[0].endswith(P.CHAT_PATH.split("?")[0]),
       _hits19[0])
@@ -2070,6 +2072,11 @@ def _fake_release(tag):
             "published_at": "2026-10-01T00:00:00Z", "name": "rel " + tag}
 
 
+# Offline fixture: do not depend on the runner's DNS for api.github.com (some
+# runners resolve it to a reserved address, which the SSRF guard correctly
+# rejects before the mocked urlopen is reached). The guard itself has its own tests.
+_orig_validate_u = P.validate_public_http_url
+P.validate_public_http_url = lambda url, allow_local=False: url
 P.urllib.request.urlopen = lambda req, timeout=None: _UpdResp(_fake_release("v9.9.9"))
 _up_new = P.check_for_update(force=True)
 P.urllib.request.urlopen = lambda req, timeout=None: _UpdResp(_fake_release("v" + P.VERSION))
@@ -2083,6 +2090,7 @@ def _boom(req, timeout=None):
 P.urllib.request.urlopen = _boom
 _up_err = P.check_for_update(force=True)
 P.urllib.request.urlopen = _orig_urlopen_u
+P.validate_public_http_url = _orig_validate_u
 check("check_for_update: 检测到更高版本 -> has_update",
       _up_new["ok"] and _up_new["has_update"] and _up_new["latest"] == "v9.9.9", _up_new)
 check("check_for_update: 同版本 -> 无更新", _up_same["ok"] and not _up_same["has_update"])
@@ -2908,14 +2916,16 @@ print("[27.6] 写入侧暴露面削减（历史工具结果首尾保留 + 中间
 _LONG29 = "".join("log line %05d %s\n" % (i, "y" * 60) for i in range(150))
 _MSGS29 = [
     {"role": "user", "content": "run"},
-    {"role": "tool", "name": "terminal", "content": _LONG29},   # 历史 -> 削
+    {"role": "tool", "name": "terminal", "content": _LONG29},   # 更早的历史 -> 削
+    {"role": "user", "content": "older"},
+    {"role": "tool", "name": "terminal", "content": _LONG29},   # 更早的历史 -> 削
     {"role": "user", "content": "again"},
-    {"role": "tool", "name": "terminal", "content": _LONG29},   # 当前轮 -> 不削
+    {"role": "tool", "name": "terminal", "content": _LONG29},   # 最近 3 条内 -> 全文保留
     {"role": "tool", "name": "cat", "content": "ok: 3 passed"},
 ]
 _flat29 = P.flatten_messages(_MSGS29)[1]
-_hist29, _cur29, _short29 = (_flat29[1]["content"], _flat29[3]["content"],
-                             _flat29[4]["content"])
+_hist29, _cur29, _short29 = (_flat29[1]["content"], _flat29[5]["content"],
+                             _flat29[6]["content"])
 _PREF29 = P.TOOL_RESULT_MARKER + " (terminal)]\n"
 _body29 = _hist29.split("\n", 1)[1]     # 剥掉 "[工具结果 (terminal)]" 前缀行
 check("削减：历史工具结果被截断（首尾保留 + 省略标记）",
@@ -2925,11 +2935,11 @@ check("削减：历史工具结果被截断（首尾保留 + 省略标记）",
 check("削减：信封前缀逐字节不变（历史与当前轮都是）",
       _hist29.startswith(_PREF29) and _cur29.startswith(_PREF29)
       and _short29.startswith(P.TOOL_RESULT_MARKER + " (cat)]\n"))
-# issue #48：默认策略改为「只保护最后 N 条工具结果」（与请求形态无关）。
-# 旧断言锁的是「当前轮 protected」——那正是缓存每轮失效的根因，已废。
-check("削减：默认只保护最后一条 tool 结果（更早的历史一律削）",
-      _cur29.startswith(_PREF29) and len(_cur29) < len(_LONG29)
-      and "已省略" in _cur29, (len(_LONG29), len(_cur29)))
+# issue #48：默认策略是「只保护最后 N 条工具结果」（与请求形态无关）。
+# issue #185：N 默认从 1 提高到 3；更早的历史仍被削，最近 3 条全文保留。
+check("削减：默认保护最近 3 条 tool 结果（更早的历史一律削）",
+      _cur29 == _PREF29 + _LONG29 and len(_hist29) < len(_LONG29),
+      (len(_LONG29), len(_hist29), len(_cur29)))
 check("削减：保护窗内的最后一条结果全文保留",
       P.flatten_messages([{"role": "user", "content": "u"},
                           {"role": "tool", "name": "terminal",
